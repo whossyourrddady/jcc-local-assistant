@@ -511,6 +511,7 @@ def test_mode_runner_real_threads_wait_for_learning_stop_before_next_mode(auto):
     entered=threading.Event();released=threading.Event();next_started=[]
     class Old:
         key='assistant';acts=False;scout=None;learning=e.runner;stop_event=threading.Event();sink=ModeSink()
+        vision = e.provider
         def preflight(self):return []
         def loop(self):
             entered.set();released.wait(2)
@@ -519,6 +520,7 @@ def test_mode_runner_real_threads_wait_for_learning_stop_before_next_mode(auto):
             return 'old exited'
     class New:
         key='autoroll';acts=True;sink=ModeSink();stop_event=threading.Event()
+        vision = e.provider
         def preflight(self):return []
         def loop(self):next_started.append(True);return 'done'
     assert not runner.start(Old()) and entered.wait(1)

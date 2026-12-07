@@ -64,3 +64,8 @@ def relation_ids(value) -> list[str]:
 
 def flag(value) -> bool | None:
     return None if value is None else value is True or str(value) == "1"
+
+
+def removes_equipment(kind: str | None, description: str) -> bool:
+    return bool(kind and ('道具' in kind or '消耗品' in kind) and
+                re.search(r'(?:取下|卸下|移除)[^。；\n]{0,16}(?:所有|全部)装备', description))

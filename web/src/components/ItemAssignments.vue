@@ -5,7 +5,7 @@ defineProps<{ plans: Advice['item_plan'] }>();
 </script>
 <template>
   <div class="item-assignments">
-    <p class="assignment-note">按当前上场棋子和装备栏分配；人口预览不改变本安排。只提供建议，不自动操作。</p>
+    <p class="assignment-note">按当前上场棋子和装备栏分配。</p>
     <p v-if="!plans.length" class="muted">暂无当前装备安排</p>
     <article v-for="plan in plans" :key="plan.key" :data-plan-key="plan.key" class="assignment">
       <div class="assignment-heading">

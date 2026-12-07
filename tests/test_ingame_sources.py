@@ -1,5 +1,4 @@
-"""三渠道消费契约：原始目录、关联推荐、即时刷新和共享官方快照。"""
-from copy import deepcopy
+"""历史攻略快照的原始目录、关联推荐与筛选。"""
 from itertools import product
 import json
 from types import SimpleNamespace
@@ -12,12 +11,10 @@ from jccbrain.core.models import GameState
 from jccbrain.core.settings import Settings
 from jccbrain.data.db import enabled_comp_sources
 from jccbrain.data.models import Guide, GuideHero
-from jccbrain.data.sync import SyncError
 from jccbrain.modes.assistant import AssistantMode
 from jccbrain.webui.api import Api
 from test_comp_sources import Bus, data
-from test_ingame_sync import IngameOfficial, STAT
-from test_seasons import FakeDataj, GAMEDATA, COMP, LINEUP
+from test_seasons import FakeDataj, GAMEDATA, COMP
 
 
 SWITCHES = list(product((False, True), repeat=3))
@@ -27,6 +24,7 @@ SWITCHES = list(product((False, True), repeat=3))
 def channels(db, monkeypatch, tmp_path):
     monkeypatch.setenv('JCC_HOME', str(tmp_path / 'runtime'))
     ctx = AppContext(Settings())
+    ctx.settings.data.source_official = ctx.settings.data.source_ingame = True
     ctx.db = db
     statistical = db.comp('104')
     for gid, membership, linked in [('web', ('web',), True), ('community', ('ingame',), True),
@@ -190,90 +188,31 @@ def test_new_channel_settings_inherit_old_official_choice(tmp_path, legacy):
     path = tmp_path / 'settings.json'
     path.write_text(json.dumps({'data': legacy}))
     loaded = Settings.load(path)
-    official = legacy.get('source_official', legacy.get('use_official', True))
+    official = legacy.get('source_official', legacy.get('use_official', False))
     assert loaded.data.source_official == official
     assert loaded.data.source_ingame == legacy.get('source_ingame', official)
     loaded.save(path)
     assert Settings.load(path) == loaded
-    assert Settings().data.source_ingame and Settings.load(tmp_path / 'missing.json').data.source_ingame
+    assert not Settings().data.source_ingame and not Settings.load(tmp_path / 'missing.json').data.source_ingame
 
 
-@pytest.mark.parametrize('official,ingame,dataj', SWITCHES)
-def test_context_sync_shares_full_official_snapshot(tmp_path, monkeypatch, official, ingame, dataj):
+def test_sync_uses_dataj_even_with_legacy_source_preferences(tmp_path, monkeypatch):
+    from jccbrain.data import dataj
+
     monkeypatch.setenv('JCC_HOME', str(tmp_path / 'runtime'))
-    from jccbrain.data import official as off, dataj as dj
-
-    class SnapshotOfficial(IngameOfficial):
-        def lineups(self, entry, season_id=None):
-            calls.append('web')
-            web_only = deepcopy(LINEUP)
-            web_only['id'] = 'web-only'
-            return [deepcopy(LINEUP), web_only]
-
-        def ingame_lineups(self, sid):
-            calls.append('ingame')
-            return super().ingame_lineups(sid)
-
-        def lineup_stats(self, ids):
-            assert set(ids) == {LINEUP['id'], 'web-only', 'new'}
-            return {LINEUP['id']: dict(STAT)}
-
-        def close(self):
-            calls.append('closed')
-
-    calls = []
-    def create_official():
-        calls.append('official-client')
-        return SnapshotOfficial()
-    def create_dataj(*args):
-        calls.append('dataj-client')
-        client = FakeDataj(GAMEDATA, [COMP])
-        client.close = lambda: calls.append('dataj-closed')
-        return client
-    monkeypatch.setattr(off, 'OfficialClient', create_official)
-    monkeypatch.setattr(dj, 'DatajClient', create_dataj)
-    ctx = AppContext(Settings())
-    ctx.settings.data.source_official, ctx.settings.data.source_ingame, ctx.settings.data.source_dataj = official, ingame, dataj
-    try:
-        if not (official or ingame or dataj):
-            with pytest.raises(SyncError, match='至少要选一个数据源'):
-                ctx.sync(False)
-            with pytest.raises(SyncError, match='至少要选一个数据源'):
-                ctx.sync_all_seasons(False)
-            assert calls == []
-            return
-        result = ctx.sync(False)
-        assert ('official-client' in calls) == (official or ingame)
-        assert ('dataj-client' in calls) == dataj
-        if official or ingame:
-            assert calls.count('web') == 1 and calls.count('ingame') == 1 and calls.count('closed') == 1
-            assert {g.id: g.channels for g in ctx.db.guides.values()} == {
-                LINEUP['id']: ('web', 'ingame'), 'web-only': ('web',), 'new': ('ingame',)}
-            assert result['data_source'] == 'official'
-            assert all(c.avg_placement is None for c in ctx.enabled_comp_catalog() if c.source == 'official')
-        else:
-            assert not ctx.db.guides and result['data_source'] == 'dataj'
-    finally:
-        if 'db' in ctx.__dict__:
-            ctx.db.close()
-        ctx.close()
-
-
-def test_only_ingame_checks_official_versions(tmp_path, monkeypatch):
-    monkeypatch.setenv('JCC_HOME', str(tmp_path / 'runtime'))
-    from jccbrain.data import official as off
-    client = IngameOfficial()
+    client = FakeDataj(GAMEDATA, [COMP])
     client.close = Mock()
     create = Mock(return_value=client)
-    monkeypatch.setattr(off, 'OfficialClient', create)
+    monkeypatch.setattr(dataj, 'DatajClient', create)
     ctx = AppContext(Settings())
-    ctx.settings.data.source_official = ctx.settings.data.source_dataj = False
+    ctx.settings.data.source_ingame = ctx.settings.data.source_official = True
+    ctx.settings.data.source_dataj = False
     try:
-        assert ctx.seasons_needing_sync()
+        assert ctx.sync(False)['data_source'] == 'dataj'
+        assert not ctx.db.guides
         create.assert_called_once()
         client.close.assert_called_once()
     finally:
-        ctx.db.close()
         ctx.close()
 
 

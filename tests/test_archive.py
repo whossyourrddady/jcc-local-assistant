@@ -8,7 +8,7 @@ import pytest
 
 from jccbrain import cli
 from jccbrain.core.seasons import season
-from jccbrain.data import archive, official as off
+from jccbrain.data import archive, dataj, official as off
 from jccbrain.data.archive import ArchiveError, diff_versions, load_archive, rebuild_version, save_archive
 from jccbrain.data.db import GameDB
 from jccbrain.data.sync import SyncError, sync_season
@@ -21,13 +21,9 @@ def entry(version):
 
 def test_original_response_gzip_and_offline_rebuild(tmp_path, monkeypatch):
     raw = b'{ "data": [], "note": "keep whitespace" }\n'
-    client = off.OfficialClient(interval_s=0)
-    client._http.close()
-    client._http = httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(200, content=raw)))
-    client.gamedata(entry("v1"))
-    files = _official_files()
-    save_archive(tmp_path / "raw", S18.id, entry("v1"), files, [], None, client.raw_responses)
-    client.close()
+    ref = entry("v1")
+    raw_responses = {off.GAMEDATA_BASE + ref["herourl"]: raw}
+    save_archive(tmp_path / "raw", S18.id, ref, _official_files(), [], None, raw_responses)
     manifest = json.loads((tmp_path / "raw" / S18.id / "v1" / "manifest.json").read_text())
     ref = manifest["files"][0]
     assert gzip.decompress((tmp_path / "raw" / S18.id / "v1" / ref["file"]).read_bytes()) == raw
@@ -94,22 +90,27 @@ def test_sync_archive_failure_keeps_previous_game_data(tmp_path, monkeypatch):
 def test_cli_check_reports_unknown_and_uses_no_data_files(tmp_path, monkeypatch, capsys):
     db = GameDB(tmp_path / "game.db")
     db.save_catalog([S18, season("16_S19")])
-    ctx = SimpleNamespace(db=db, seasons_needing_sync=lambda: [(S18.id, None, "v1")], close=lambda: None)
+    from jccbrain.core.settings import Settings
+
+    ctx = SimpleNamespace(db=db, settings=Settings(), close=lambda: None)
     monkeypatch.setattr(cli, "_ctx", lambda args: ctx)
 
     class VersionsOnly:
-        def find_version(self, s):
-            if s.id == "16_S19":
-                raise off.OfficialError("无法确认")
-            return {"version": "v1"}
+        def __init__(self, base_url, set_id, interval):
+            self.set_id = set_id
+
+        def latest_version(self):
+            if self.set_id == 16:
+                raise dataj.DatajError("服务暂不可用")
+            return "v1"
 
         def close(self):
             pass
 
-    monkeypatch.setattr(off, "OfficialClient", VersionsOnly)
+    monkeypatch.setattr(dataj, "DatajClient", VersionsOnly)
     assert cli.cmd_db_check(SimpleNamespace(json=True)) == 1
     rows = json.loads(capsys.readouterr().out)
     assert rows[0]["latest"] == "v1" and rows[0]["status"] == "需要同步"
-    assert rows[1]["latest"] is None and "无法确认" in rows[1]["status"]
+    assert rows[2]["latest"] is None and "服务暂不可用" in rows[2]["status"]
     assert not (tmp_path / "raw").exists()
     db.close()

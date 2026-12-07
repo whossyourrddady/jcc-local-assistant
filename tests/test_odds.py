@@ -1,4 +1,5 @@
 from collections import Counter
+from math import comb
 
 import pytest
 
@@ -38,9 +39,14 @@ def test_hit_curve_impossible_when_pool_exhausted(pool):
 
 
 def test_single_roll_matches_closed_form(pool):
-    p = pool.slot_prob("奥恩", 6)
+    tier_odds = pool.rules.odds(6)[0]
+    total = pool.tier_total(1)
+    other = total - pool.remaining('奥恩')
+    slots = pool.rules.shop_slots
+    no_hit = sum(comb(slots, draws) * tier_odds**draws * (1-tier_odds)**(slots-draws)
+                 * comb(other, draws) / comb(total, draws) for draws in range(slots+1))
     c = hit_curve(pool, "奥恩", 1, 6, max_rolls=1)
-    assert c[1] == pytest.approx(1 - (1 - p) ** 5)
+    assert c[1] == pytest.approx(1 - no_hit)
 
 
 def test_hit_odds_fields(pool):

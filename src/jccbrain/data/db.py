@@ -13,12 +13,14 @@ import threading
 from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterator
 
 from jccbrain.core import paths
-from jccbrain.core.seasons import DEFAULT_SEASON_ID, LEGACY_SET_IDS, SEASONS, Season, make_season, season
+from jccbrain.core.seasons import DEFAULT_SEASON_ID, LEGACY_SET_IDS, MUSIC_SEASON_ID, SEASONS, Season, make_season, season
+from jccbrain.data.equipment import build_equipment_profiles
+from jccbrain.data.intel import dataj_matches_patch
 from jccbrain.data.models import (Augment, Comp, CompAugment, CompHero, Encounter, Guide, GuideHero, Hero, Item,
                                   HeroStats, Mechanic, SkillValue, Trait, TraitLevel, UnlockCondition)
 from jccbrain.data.structure import activation, item_kind, linked_trait, relation_ids, trait_levels
@@ -27,7 +29,7 @@ from jccbrain.data.official import INGAME_SEASONS
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 12
 SCHEMA_FILE = Path(__file__).with_name("schema.sql")
 
 # 按赛季区分的游戏数据表
@@ -35,8 +37,9 @@ SET_TABLES = ("heroes", "hero_stars", "unlock_conditions", "traits", "items", "a
               "comps", "comp_heroes", "comp_augments", "comp_builds", "encounters", "guides", "guide_heroes")
 
 _CACHE_FIELDS = ('game_version', 'stats_version', 'data_source', 'synced_at', 'heroes', 'heroes_by_name',
+                 'equipment_profiles',
                  'traits', 'items', 'augments', 'augments_by_name', 'aliases', 'comps', 'mechanics',
-                 'encounters', 'guides', 'official_comps')
+                 'encounters', 'guides', 'official_comps', 'augment_stats', 'tempo_profiles')
 
 
 def _j(v) -> str:
@@ -130,7 +133,7 @@ class GameDB:
                 _create_schema(c)
                 for name, declaration in {"skill_values": "TEXT NOT NULL DEFAULT '[]'",
                                           "skill_brief_values": "TEXT NOT NULL DEFAULT '[]'",
-                                          "sell_price": "INTEGER", "skill_icon": "TEXT",
+                                          "sell_price": "INTEGER", "shop_tier": "INTEGER", "skill_icon": "TEXT",
                                           "variant_of": "TEXT", "unit_kind": "TEXT NOT NULL DEFAULT 'other'"}.items():
                     if name not in _columns(c, "heroes"):
                         c.execute(f"ALTER TABLE heroes ADD COLUMN {name} {declaration}")
@@ -145,6 +148,7 @@ class GameDB:
                     if name not in _columns(c, "guides"):
                         c.execute(f"ALTER TABLE guides ADD COLUMN {name} {declaration}")
                 additions = {
+                    "comp_builds": {"details": "TEXT NOT NULL DEFAULT '{}'"},
                     "traits": {"levels": "TEXT NOT NULL DEFAULT '[]'", "activation": "TEXT NOT NULL DEFAULT 'standard'"},
                     "items": {"fetter_id": "TEXT", "trait_id": "TEXT", "effect_type": "TEXT", "raw_kind": "TEXT"},
                     "augments": {"fetter_id": "TEXT", "fetter_type": "TEXT", "hero_enhancement_type": "TEXT",
@@ -205,6 +209,15 @@ class GameDB:
     def season(self) -> Season:
         return season(self.season_id, self.catalog())
 
+    def comp_builds(self, comp_id: str) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM comp_builds WHERE season_id=? AND comp_id=? ORDER BY people, rank",
+                (self.season_id, comp_id),
+            ).fetchall()
+        return [{**dict(row), 'heroes': json.loads(row['heroes'] or '[]'), 'details': json.loads(row['details'])}
+                for row in rows]
+
     def use_season(self, season_id: str) -> None:
         """切换到另一个赛季并重新载入（该赛季没同步过时数据为空）。"""
         self.season_id = str(season_id)
@@ -248,10 +261,12 @@ class GameDB:
         return row[0] if row else default
 
     def replace_table(self, conn: sqlite3.Connection, table: str, rows: list[dict],
-                      season_id: str | None = None) -> None:
-        """清空某个赛季（默认当前赛季）在该表的行并整批写入（同步用）。"""
+                      season_id: str | None = None, *, partition: dict[str, str] | None = None) -> None:
+        """替换赛季数据；并行出榜的来源可分别替换自己的补丁分区。"""
         sid = self.season_id if season_id is None else str(season_id)
-        conn.execute(f"DELETE FROM {table} WHERE season_id = ?", (sid,))
+        keys = {'season_id': sid, **(partition or {})}
+        where = ' AND '.join(f'{key} = ?' for key in keys)
+        conn.execute(f"DELETE FROM {table} WHERE {where}", tuple(keys.values()))
         if not rows:
             return
         cols = [c for c in rows[0].keys() if c != "season_id"]
@@ -272,6 +287,19 @@ class GameDB:
             rows = self._conn.execute("SELECT * FROM seasons").fetchall()
         return {r["season_id"]: {k: r[k] for k in ("name", "game_version", "stats_version", "data_source", "synced_at")}
                 for r in rows}
+
+    def intel_due(self, season_id: str, patch: str, include_dataj: bool) -> bool:
+        with self._lock:
+            sources = dict(self._conn.execute(
+                "SELECT source, MAX(fetched_at) FROM augment_stats WHERE season_id=? AND patch=? AND comp_id='' GROUP BY source",
+                (season_id, patch)))
+            guide_time = self._conn.execute(
+                "SELECT MAX(fetched_at) FROM comp_tempo_profiles WHERE season_id=? AND patch=?", (season_id, patch)).fetchone()[0]
+        times = [sources.get('maomi'), guide_time]
+        if include_dataj:
+            times.append(sources.get('dataj'))
+        stale_before = datetime.now(timezone.utc) - timedelta(hours=12)
+        return any(not t or datetime.fromisoformat(t) <= stale_before for t in times)
 
     # ---------------------------------------------------------------- 载入内存
     def reload(self) -> None:
@@ -304,6 +332,11 @@ class GameDB:
         self.stats_version: str | None = season_row["stats_version"] if season_row else None
         self.data_source: str | None = season_row["data_source"] if season_row else None
         self.synced_at: str | None = season_row["synced_at"] if season_row else None
+        patch_args = (sid, self.game_version)
+        self.augment_stats = [dict(r) for r in self._conn.execute(
+            "SELECT * FROM augment_stats WHERE season_id=? AND patch=? ORDER BY name,comp_id,stage,source", patch_args)]
+        self.tempo_profiles = [{**dict(r), 'notes': json.loads(r['notes'])} for r in self._conn.execute(
+            "SELECT * FROM comp_tempo_profiles WHERE season_id=? AND patch=? ORDER BY published_at DESC", patch_args)]
         self.heroes: dict[str, Hero] = {}
         self.heroes_by_name: dict[str, Hero] = {}
         stars: dict[str, list[HeroStats]] = defaultdict(list)
@@ -319,7 +352,8 @@ class GameDB:
             h = Hero(r["id"], r["name"], r["cost"], tuple(json.loads(r["traits"])), bool(r["in_pool"]),
                      r["role_tag"], r["attack_range"], r["skill_name"], r["skill_desc"], r["picture"],
                      values, r["sell_price"], r["skill_icon"], tuple(stars[r["id"]]),
-                     tuple(json.loads(r["skill_brief_values"])), r["variant_of"], r["unit_kind"], tuple(unlocks[r["id"]]))
+                     tuple(json.loads(r["skill_brief_values"])), r["variant_of"], r["unit_kind"],
+                     tuple(unlocks[r["id"]]), r["shop_tier"])
             self.heroes[h.id] = h
             # 同名变体：优先保留进商店的那个
             if h.name not in self.heroes_by_name or (h.in_pool and not self.heroes_by_name[h.name].in_pool):
@@ -362,7 +396,10 @@ class GameDB:
                 r["augment_id"], r["name"], r["tier"], r["rating"], r["play_rate"], r["avg_placement"],
                 r["top4_rate"], r["placement_delta"]))
         self.comps: dict[str, Comp] = {}
-        for r in q("SELECT * FROM comps ORDER BY avg_placement"):
+        comp_rows = q("SELECT * FROM comps ORDER BY avg_placement")
+        if sid == MUSIC_SEASON_ID and self.data_source == 'official' and not dataj_matches_patch(self.game_version, self.stats_version):
+            comp_rows = ()
+        for r in comp_rows:
             self.comps[r["id"]] = Comp(
                 r["id"], r["name"], r["tier"], r["avg_placement"], r["top4_rate"], r["top_rate"], r["pick_rate"],
                 r["sample_count"], r["game_version"], json.loads(r["traits"] or "[]"),
@@ -378,6 +415,8 @@ class GameDB:
         self.encounters: dict[str, Encounter] = {
             r["name"]: Encounter(r["id"], r["name"], r["description"] or "") for r in q("SELECT * FROM encounters")}
         self._load_guides(q)
+        self.equipment_profiles = build_equipment_profiles(self.items, self.heroes, self.heroes_by_name,
+                                                           self.comps.values(), sid, self.game_version)
 
     def _load_guides(self, q) -> None:
         hero_name = {h.id: h.name for h in self.heroes.values()}
@@ -456,7 +495,7 @@ class GameDB:
 
     def pool_heroes(self) -> list[Hero]:
         """赛季内静态的普通卡池候选（每个名字一个），不含对局内解锁状态。"""
-        return [h for h in self.heroes_by_name.values() if h.in_pool and 1 <= h.cost <= 5]
+        return [h for h in self.heroes_by_name.values() if h.in_pool and 1 <= h.tier <= 5]
 
     def variants(self, name_or_id: str) -> list[Hero]:
         """主形态和全部变体（含传入的变体自身），按 id 排序；支持名字/别名/基础 id。"""
@@ -564,6 +603,9 @@ class GameDB:
             "linked_comps": sum(c.guide is not None for c in self.comps.values()),
             "comps_total": len(self.comps_ranked()),
             "unlock_conditions": sum(len(h.unlock_conditions) for h in self.heroes.values()),
+            "dataj_augment_stats": sum(row['source'] == 'dataj' for row in self.augment_stats),
+            "maomi_augment_stats": sum(row['source'] == 'maomi' for row in self.augment_stats),
+            "community_profiles": len(self.tempo_profiles),
             "game_version": self.game_version, "stats_version": self.stats_version, "data_source": self.data_source,
             "synced_at": self.synced_at,
         }

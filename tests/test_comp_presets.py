@@ -164,12 +164,19 @@ def test_unavailable_watch_retention_rejects_new_invalid_ids_atomically(presets,
     assert api._bus.events == events
 
 
-def test_catalog_aliases_resolve_once_without_changing_browser_or_scout(presets):
-    ctx, api = presets; a=ctx.db.comps['A']; guide=Guide('linked','关联原始攻略','D',None); guide.comp=a
+@pytest.mark.parametrize('official_enabled,browser_ids', [
+    (False, {'A', 'B'}),
+    (True, {'A', 'B', 'official:linked'}),
+])
+def test_catalog_aliases_resolve_once_without_changing_browser_or_scout(presets, official_enabled, browser_ids):
+    ctx, api = presets
+    ctx.settings.data.source_official = official_enabled
+    a=ctx.db.comps['A']; guide=Guide('linked','关联原始攻略','D',None); guide.comp=a
     alias=replace(a,id='official:linked',source='official',guide=guide,guide_id='linked');ctx.db.guides['linked']=guide;ctx.db.official_comps[alias.id]=alias
     cid=create(api,['A','official:linked']);enable(api,cid)
     scope=ctx.assistant_selection();assert scope['catalog_count']==2 and scope['effective_count']==1 and scope['candidate_ids']==['A']
-    assert len(data(api.comps())['rows'])==3 and len(ctx.enabled_comps())==2
+    assert {row['id'] for row in data(api.comps())['rows']} == browser_ids
+    assert len(ctx.enabled_comps()) == 2
     assert {c.id for c in ctx.scout.comps_getter()}=={'A','B'}
 
 

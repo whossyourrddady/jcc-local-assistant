@@ -2,7 +2,8 @@
 
 模型：
 - 每个费用的公共卡池 = 该费用英雄数 × 每张卡的数量（rules.pool_size）。
-- 商店每格独立：先按等级概率抽费用，再在该费用剩余卡中按张数均匀抽。
+- 每格先按等级抽档位，同次商店展示的卡在该档位内无放回。
+- 刷新前未购买的卡返回牌库，已买卡继续占用牌池。
 - 「被拿走」的张数 = 自己持有 + 已知对手持有 + 手动修正。看不到的对手持有量无法得知，
   概率因此偏乐观，可在 UI 里手动补「别人拿了几张」。
 """
@@ -10,10 +11,15 @@ from __future__ import annotations
 
 import random
 from collections import Counter
-from dataclasses import dataclass, field
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING
 
 from jccbrain.core.rules import SetRules
 from jccbrain.data.models import Hero
+
+if TYPE_CHECKING:
+    from jccbrain.data.db import GameDB
 
 
 @dataclass
@@ -42,21 +48,42 @@ class PoolState:
         h = self.heroes.get(name)
         if not h:
             return 0
-        return max(self.rules.pool_size.get(h.cost, 0) - self.taken[name], 0)
+        return max(self.rules.pool_size.get(h.tier, 0) - self.taken[name], 0)
 
     def tier_total(self, cost: int) -> int:
         """该费用卡池剩余总张数。"""
         size = self.rules.pool_size.get(cost, 0)
-        return sum(max(size - self.taken[h.name], 0) for h in self.heroes.values() if h.cost == cost)
+        return sum(max(size - self.taken[h.name], 0) for h in self.heroes.values() if h.tier == cost)
 
     def slot_prob(self, name: str, level: int, odds: list[float] | None = None) -> float:
         """商店某一格刷出该英雄的概率。"""
-        cost = self.cost_of(name)
-        if cost is None:
+        hero = self.heroes.get(name)
+        if hero is None:
             return 0.0
-        tier_odds = (odds or self.rules.odds(level))[cost - 1]
-        total = self.tier_total(cost)
+        tier_odds = (odds or self.rules.odds(level))[hero.tier - 1]
+        total = self.tier_total(hero.tier)
         return tier_odds * self.remaining(name) / total if total else 0.0
+
+
+def known_taken(owned: Counter[str], scouted: Mapping[str, int], manual: Mapping[str, int]) -> Counter[str]:
+    taken = owned.copy()
+    for name in scouted.keys() | manual.keys():
+        taken[name] += max(scouted.get(name, 0), manual.get(name, 0))
+    return taken
+
+
+def strategy_pool(db: GameDB, rules: SetRules, taken: Counter[str], hero: Hero,
+                  pool: PoolState | None = None) -> tuple[PoolState | None, bool]:
+    if rules.pool_odds_available and pool is not None:
+        return pool, False
+    if rules.borrowed or hero.unlock_conditions or hero.tier not in rules.reference_pool_size:
+        return None, False
+    heroes = {entry.name: entry for entry in db.pool_heroes()
+              if not entry.unlock_conditions and entry.tier in rules.reference_pool_size}
+    if hero.name not in heroes:
+        return None, False
+    reference = replace(rules, pool_size=rules.reference_pool_size)
+    return PoolState(reference, heroes, taken.copy(), basis='按参考卡池和已知占牌估算'), True
 
 
 @dataclass(frozen=True)
@@ -73,33 +100,52 @@ class HitOdds:
     gold_for_80: int | None
 
 
-def _binom_pmf(n: int, p: float) -> list[float]:
-    from math import comb
-    return [comb(n, k) * p ** k * (1 - p) ** (n - k) for k in range(n + 1)]
+def _shop_hit_pmf(slots: int, tier_odds: float, target: int, total: int) -> list[float]:
+    """A same-tier miss also occupies a copy until the shop refreshes."""
+    draws = {(0, 0): 1.}
+    for _ in range(slots):
+        updated: Counter[tuple[int, int]] = Counter()
+        for (hits, used), mass in draws.items():
+            remaining = total - used
+            if not remaining:
+                updated[hits, used] += mass
+                continue
+            p_hit = tier_odds * (target - hits) / remaining
+            p_miss = tier_odds * (remaining - target + hits) / remaining
+            if p_hit:
+                updated[hits + 1, used + 1] += mass * p_hit
+            if p_miss:
+                updated[hits, used + 1] += mass * p_miss
+            if tier_odds < 1.:
+                updated[hits, used] += mass * (1. - tier_odds)
+        draws = updated
+    dist = [0.] * (slots + 1)
+    for (hits, _), mass in draws.items():
+        dist[hits] += mass
+    return dist
 
 
 def hit_curve(pool: PoolState, name: str, need: int, level: int, max_rolls: int = 60,
               odds: list[float] | None = None) -> list[float]:
     """curve[r] = 刷新 r 次内累计拿到 need 张的概率（每次刷新后把看到的目标卡全买下）。
 
-    状态 j = 已拿到的张数；每次刷新 5 格，每格命中概率随 j 增加而下降（卡池被自己拿走）。
+    状态 j = 已购买的张数。每次刷新后未购买的同档卡回池。
     """
     slots = pool.rules.shop_slots
-    cost = pool.cost_of(name)
-    if cost is None or need <= 0:
+    hero = pool.heroes.get(name)
+    if need <= 0:
         return [1.0] * (max_rolls + 1)
-    tier_odds = (odds or pool.rules.odds(level))[cost - 1]
-    rem0, total0 = pool.remaining(name), pool.tier_total(cost)
+    if hero is None:
+        return [0.0] * (max_rolls + 1)
+    tier_odds = (odds or pool.rules.odds(level))[hero.tier - 1]
+    rem0, total0 = pool.remaining(name), pool.tier_total(hero.tier)
     if rem0 < need:
         return [0.0] * (max_rolls + 1)
 
     dist = [0.0] * (need + 1)
     dist[0] = 1.0
     curve = [0.0]
-    trans = []
-    for j in range(need):
-        p = tier_odds * (rem0 - j) / (total0 - j) if total0 - j > 0 else 0.0
-        trans.append(_binom_pmf(slots, p))
+    trans = [_shop_hit_pmf(slots, tier_odds, rem0 - j, total0 - j) for j in range(need)]
     for _ in range(max_rolls):
         nxt = [0.0] * (need + 1)
         nxt[need] = dist[need]
@@ -109,7 +155,7 @@ def hit_curve(pool: PoolState, name: str, need: int, level: int, max_rolls: int 
             for k, pk in enumerate(trans[j]):
                 nxt[min(need, j + k)] += dist[j] * pk
         dist = nxt
-        curve.append(dist[need])
+        curve.append(min(1.0, dist[need]))  # Long DP chains can sum to slightly more than one in floating point.
     return curve
 
 
@@ -121,6 +167,9 @@ def hit_odds(pool: PoolState, name: str, level: int, need: int = 1,
     p = pool.slot_prob(name, level, odds)
     slots = pool.rules.shop_slots
     curve = hit_curve(pool, name, need, level, max_rolls=150, odds=odds)
+    tier = pool.heroes[name].tier
+    shop = _shop_hit_pmf(slots, (odds or pool.rules.odds(level))[tier - 1],
+                         pool.remaining(name), pool.tier_total(tier))
 
     def rolls_for(target: float) -> int | None:
         return next((r for r, v in enumerate(curve) if v >= target), None)
@@ -132,7 +181,7 @@ def hit_odds(pool: PoolState, name: str, level: int, need: int = 1,
 
     return HitOdds(
         name=name, cost=cost, remaining=pool.remaining(name), slot_prob=p,
-        per_roll=1 - (1 - p) ** slots, expected_per_roll=p * slots,
+        per_roll=1 - shop[0], expected_per_roll=sum(hits * mass for hits, mass in enumerate(shop)),
         rolls_for_50=r50, rolls_for_80=r80, gold_for_50=gold(r50), gold_for_80=gold(r80),
     )
 
@@ -179,7 +228,7 @@ def simulate_rolldown(pool: PoolState, targets: dict[str, int], gold: int, level
     odds = odds or rules.odds(level)
     by_cost: dict[int, list[str]] = {}
     for h in pool.heroes.values():
-        by_cost.setdefault(h.cost, []).append(h.name)
+        by_cost.setdefault(h.tier, []).append(h.name)
 
     hits = Counter()
     all_hits = 0
@@ -204,8 +253,9 @@ def simulate_rolldown(pool: PoolState, targets: dict[str, int], gold: int, level
                 if tot == 0:
                     continue
                 n = rng.choices(names, weights)[0]
-                if n in need and g >= cost:
-                    g -= cost
+                price = pool.heroes[n].cost
+                if n in need and g >= price:
+                    g -= price
                     taken[n] += 1
                     need[n] -= 1
                     if need[n] == 0:

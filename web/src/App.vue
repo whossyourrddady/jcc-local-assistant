@@ -7,6 +7,7 @@ import AppShell from './layout/AppShell.vue';
 import ToastHost from './components/ToastHost.vue';
 import AlertHost from './components/AlertHost.vue';
 import { useRoute } from 'vue-router';
+import { isWindows } from './platform';
 const route = useRoute();
 </script>
 <template>
@@ -14,8 +15,10 @@ const route = useRoute();
   <template v-else>
     <AppShell />
     <SettingsSheet />
-    <LabelUnitsSheet />
-    <CalibrateSheet />
+    <template v-if="!isWindows">
+      <LabelUnitsSheet />
+      <CalibrateSheet />
+    </template>
     <DatabaseStatsSheet />
     <ToastHost />
     <AlertHost />

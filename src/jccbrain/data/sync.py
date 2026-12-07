@@ -1,32 +1,26 @@
-"""同步游戏数据到本地数据库。
-
-数据源可多选（设置 data.source_official / data.source_dataj），官方资料库是权威：
-- 官方资料库（official.py）：英雄、羁绊、装备、海克斯、自然仙灵、开局奇遇、官方阵容攻略，全部以官方为准；
-  官方取不到时（且选了 dataj）退回 dataj 的基础数据。
-- dataj.cc：阵容统计（排行、名次、阵容内海克斯表现、过渡站位），并补官方没有的搜索别名、英雄 AD/AP 标签、
-  自然仙灵出现回合和分类。阵容里的英雄名、费用、装备名一律按官方数据改写。dataj 只覆盖部分赛季（Season.dataj_set）。
-
-    jcc db sync                      全量同步当前赛季
-    jcc db sync --quick              不拉每个阵容的详情
-    jcc db sync --season 16_S19      同步指定赛季
-    jcc db sync --sources official   只用官方资料库
-
-每次只替换这一个赛季的数据，其他赛季不受影响。
-"""
+"""从 DataJ 更新每个赛季的本地图鉴与阵容。历史原始快照可离线重建。"""
 from __future__ import annotations
 
 import json
 import logging
+import re
 from datetime import datetime
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
-from jccbrain.core.seasons import Season
+import httpx
+
+from jccbrain.core.seasons import MUSIC_SEASON_ID, Season
 from jccbrain.data import official as off
+from jccbrain.data import intel
+from jccbrain.data.community_guides import load_community
 from jccbrain.data.dataj import DatajClient, DatajError
 from jccbrain.data.db import GameDB, _j
 from jccbrain.data.hero_details import hero_key, parse_skill_values, star_row
 from jccbrain.data.units import classify_units
 from jccbrain.data.structure import activation, flag, item_kind, linked_trait, trait_levels
+
+if TYPE_CHECKING:
+    from jccbrain.data.archive import ArchivedOfficial
 
 log = logging.getLogger(__name__)
 
@@ -71,11 +65,15 @@ def convert_gamedata(data: dict) -> dict[str, list[dict]]:
         if hid in seen_ids:
             continue
         seen_ids.add(hid)
-        cost = int(h.get("price") or 0)
+        shop_tier = int(h.get("price") or 0)
+        buy_price = int(h.get("buyPrice") or 0)
+        sell_price = int(h.get("sellPrice") or 0)
+        cost = buy_price if buy_price > 0 else 7 if star == 1 and shop_tier == 5 and sell_price == 7 else shop_tier
         trait_ids = _split_ids(h.get("raceId")) + _split_ids(h.get("jobId"))
         names = [traits[t]["name"] for t in trait_ids if t in traits]
         heroes.append({
-            "id": hid, "name": h["name"], "cost": cost, "traits": _j(names), "trait_ids": _j(trait_ids),
+            "id": hid, "name": h["name"], "cost": cost, "shop_tier": shop_tier,
+            "traits": _j(names), "trait_ids": _j(trait_ids),
             "in_pool": 0, "role_tag": h.get("tag"), "attack_range": h.get("attackRange"),
             "hp": h.get("initHp") if star == 1 else None, "armor": h.get("armor") if star == 1 else None,
             "magic_resist": h.get("magicResist") if star == 1 else None,
@@ -95,7 +93,7 @@ def convert_gamedata(data: dict) -> dict[str, list[dict]]:
         "trait_id": linked_trait(e.get("fetterId"), e["name"], e.get("type"), traits),
         "effect_type": e.get("effectType"),
         "description": "\n".join(dict.fromkeys(x for x in (e.get("basicDesc"), e.get("descText")) if x)),
-        "recipe": _j([x for x in (e.get("synthesis1"), e.get("synthesis2")) if x and x != "0"]),
+        "recipe": _j([str(x) for x in (e.get("synthesis1"), e.get("synthesis2")) if x and str(x) != "0"]),
         "picture": e.get("picture"),
     } for e in data.get("equip", [])]
 
@@ -149,6 +147,17 @@ def convert_comp(c: dict, items: dict[str, str], game_version: str | None,
     return comp, heroes
 
 
+def convert_dataj_unlocks(rows: list[dict]) -> list[dict]:
+    result = []
+    for row in rows:
+        key = hero_key({'id': row['heroId']})
+        hero_id = key[0] if key else str(row['heroId'])
+        result.append({'hero_id': hero_id, 'id': str(row['missionId']), 'description': row.get('condition') or '',
+                       'task_tips': row.get('tasktips') or '', 'condition_id': str(row.get('conditionId', '')),
+                       'visible': int(str(row.get('show', 1)) == '1'), 'raw': _j(row)})
+    return result
+
+
 def convert_comp_hexes(comp_id: str, hexes: list[dict]) -> list[dict]:
     return [{
         "comp_id": comp_id, "augment_id": str(h["hexId"]), "name": h.get("name"), "tier": h.get("level"),
@@ -161,13 +170,20 @@ def convert_comp_hexes(comp_id: str, hexes: list[dict]) -> list[dict]:
 def convert_comp_builds(comp_id: str, groups: list[dict], hero_names: dict[str, str]) -> list[dict]:
     rows = []
     for g in groups:
-        for b in g.get("builds", [])[:3]:
+        for index, b in enumerate(g.get("builds", []), 1):
+            heroes = []
+            for h in b.get("heroes", []):
+                full_id, base_id = str(h.get("heroId") or ""), str(h.get("heroBaseId") or "")
+                hero_id = full_id if full_id in hero_names else base_id if base_id in hero_names else full_id or base_id
+                heroes.append({"hero_id": hero_id, "name": hero_names.get(hero_id), "star": h.get("heroStarNum"),
+                               "kind": h.get("heroType"), "position": h.get("position")})
             rows.append({
-                "comp_id": comp_id, "people": g.get("peopleNum"), "rank": b.get("rank") or len(rows),
+                "comp_id": comp_id, "people": g["peopleNum"], "rank": b.get("rank") or index,
                 "win_rate": b.get("winRate"), "sample_count": b.get("sampleCount"),
-                "heroes": _j([{"hero_id": str(h.get("heroBaseId")), "name": hero_names.get(str(h.get("heroBaseId"))),
-                               "star": h.get("heroStarNum"), "position": h.get("position")}
-                              for h in b.get("heroes", [])]),
+                "heroes": _j(heroes),
+                "details": _j({"id": b.get("id"), "version": b.get("gameVersion"), "population_rate": g.get("playRate"),
+                               "avg_placement": b.get("avgPlacement"), "top4_rate": b.get("top4Rate"),
+                               "top_rate": b.get("topRate"), "updated_at": b.get("updatedAt")}),
             })
     return rows
 
@@ -177,22 +193,28 @@ class SyncError(RuntimeError):
     pass
 
 
-def sync_season(db: GameDB, season: Season, *, official: off.OfficialClient | None = None,
-                dataj: DatajClient | None = None, official_version: str | None = None,
-                dataj_version: str | None = None, details: bool = True, progress: Progress | None = None) -> dict:
-    """同步一个赛季。official / dataj 为 None 表示不用该数据源，至少要有一个。
+def _fetch_intel(label: str, load: Callable, say: Progress):
+    try:
+        return load()
+    except (DatajError, httpx.HTTPError, ValueError, TypeError, KeyError) as exc:
+        say(f"{label}同步失败，保留同补丁已验证的快照：{exc}")
+        return None
 
-    official_version：官方资料库版本（默认最新）；dataj_version：dataj 统计版本（默认最新）。
-    """
+
+def sync_season(db: GameDB, season: Season, *, official: ArchivedOfficial | None = None,
+                dataj: DatajClient | None = None, official_version: str | None = None,
+                dataj_version: str | None = None, details: bool = True, progress: Progress | None = None,
+                include_guides: bool = True) -> dict:
+    """从 DataJ 同步一个赛季。official 参数用于导入已有历史快照。"""
     say = progress or (lambda m: log.info(m))
     sid = season.id
     if official is None and dataj is None:
-        raise SyncError("至少要选一个数据源")
+        raise SyncError("需要 DataJ 客户端或本地历史快照")
     if dataj is not None and season.dataj_set is None:
         say(f"dataj.cc 没有「{season.label}」的数据，只用官方资料库")
         dataj = None
         if official is None:
-            raise SyncError(f"「{season.label}」只有官方资料库有数据，请在数据源里勾选官方资料库")
+            raise SyncError(f"DataJ 暂未覆盖「{season.label}」")
 
     # 1. 官方资料库：基础数据 + 攻略 + 赛季列表
     off_files: dict[str, list[dict]] | None = None
@@ -211,19 +233,20 @@ def sync_season(db: GameDB, season: Season, *, official: off.OfficialClient | No
             off_version = entry.get("version")
             say(f"{season.label} 官方资料库版本 {off_version}，拉取基础数据…")
             off_files = official.gamedata(entry)
-            say("拉取官方阵容攻略…")
-            try:
-                lineups = official.lineups(entry, sid)
-            except off.OfficialError as e:
-                log.warning("官方阵容攻略获取失败：%s", e)
-                say(f"官方阵容攻略获取失败：{e}")
-            if hasattr(official, "ingame_lineups"):
-                say("拉取微社区阵容…")
+            if include_guides:
+                say("拉取官方阵容攻略…")
                 try:
-                    ingame = official.ingame_lineups(sid)
+                    lineups = official.lineups(entry, sid)
                 except off.OfficialError as e:
-                    log.warning("微社区阵容获取失败：%s", e)
-                    say(f"微社区阵容获取失败：{e}")
+                    log.warning("官方阵容攻略获取失败：%s", e)
+                    say(f"官方阵容攻略获取失败：{e}")
+                if hasattr(official, "ingame_lineups"):
+                    say("拉取微社区阵容…")
+                    try:
+                        ingame = official.ingame_lineups(sid)
+                    except off.OfficialError as e:
+                        log.warning("微社区阵容获取失败：%s", e)
+                        say(f"微社区阵容获取失败：{e}")
             web_lineups = lineups
             lineups = off.merge_lineups(web_lineups, ingame)
         except off.OfficialError as e:
@@ -237,14 +260,28 @@ def sync_season(db: GameDB, season: Season, *, official: off.OfficialClient | No
     if dataj is not None:
         try:
             version = dataj_version or dataj.latest_version()
-            dj_data = dataj.gamedata()
+            if sid == MUSIC_SEASON_ID and off_version and not intel.dataj_matches_patch(off_version, version):
+                say(f"DataJ 版本 {version} 与官方 {off_version} 不同，本次使用当季资料和本地规则")
+            else:
+                dj_data = dataj.gamedata()
         except DatajError as e:
             if off_files is None:
                 raise SyncError(f"dataj 获取失败：{e}") from e
             log.warning("dataj 获取失败，本次只更新官方数据：%s", e)
             say(f"dataj 获取失败，本次只更新官方数据（阵容统计保持不变）：{e}")
             version, dj_data = None, None
+    if off_files is None and dj_data is None:
+        raise SyncError('本次没有取得与补丁对应的基础资料，保留本地库')
     source = "official" if off_files is not None else "dataj"
+    dataj_patch = None
+    if source == 'dataj':
+        versions = {row['version'] for row in dj_data.get('hero', []) if row.get('version')}
+        # DataJ 旧赛季图鉴沿用每条记录最后变更时的版本号。
+        dataj_patch = max(versions, key=lambda value: (tuple(map(int, re.findall(r'\d+', value))), value), default=version)
+        if not version or not dj_data.get('hero'):
+            raise SyncError(f'DataJ 未返回「{season.label}」的完整基础资料')
+        if sid == MUSIC_SEASON_ID and not intel.dataj_matches_patch(dataj_patch, version):
+            raise SyncError(f'DataJ 的图鉴 {dataj_patch} 与阵容榜 {version} 版本不同')
     tables = convert_gamedata(off.to_gamedata(off_files, dj_data) if off_files is not None else dj_data)
     encounters = off.convert_encounters(off_files.get("galaxy", [])) if off_files else []
     lineup_tags = official.lineup_tags() if lineups else None
@@ -263,34 +300,75 @@ def sync_season(db: GameDB, season: Season, *, official: off.OfficialClient | No
         f"（基础数据来源 {source}）")
 
     # 3. dataj 阵容统计；英雄名、费用、装备名以基础数据（官方）为准
-    comps, comp_heroes, comp_augs, comp_builds = [], [], [], []
+    comps, comp_heroes, comp_augs, comp_builds = [], [], [], {}
+    fixed_patch = (off_version or dataj_patch) if sid == MUSIC_SEASON_ID and not getattr(official, 'offline', False) else None
+    fetched_at = intel.utc_now()
+    aug_names = {r["id"]: r["name"] for r in tables["augments"]}
+    stats_batches = []
+    tempo_profiles = None
+    ranked = None
     if dj_data is not None:
         say(f"拉取阵容排行（dataj {version}）…")
-        ranked = dataj.comp_rank(version)
+        try:
+            ranked = dataj.comp_rank(version)
+        except DatajError as exc:
+            if off_files is None:
+                raise SyncError(f"DataJ 阵容排行不可用，保留本地库：{exc}") from exc
+            say(f'DataJ 阵容排行同步失败，保留同版本阵容：{exc}')
+        if off_files is None and not ranked:
+            raise SyncError(f"DataJ 未返回「{season.label}」的阵容排行，保留本地库")
+    if ranked is not None:
         item_names = {r["id"]: r["name"] for r in tables["items"]}
         hero_rows = {r["id"]: r for r in tables["heroes"]}
         hero_names = {i: r["name"] for i, r in hero_rows.items()}
-        aug_names = {r["id"]: r["name"] for r in tables["augments"]}
+        pool_by_name = {r['name']: r for r in tables['heroes'] if r['in_pool']}
         for i, c in enumerate(ranked, 1):
             detail = None
             if details:
                 say(f"[{i}/{len(ranked)}] {c['name']}")
                 try:
                     detail = dataj.comp_detail(c["compId"], version)
-                    hexes = convert_comp_hexes(str(c["compId"]), dataj.comp_hexes(c["compId"], version))
+                    comp_id = str(c['compId'])
+                    raw_hexes = dataj.comp_hexes(c["compId"], version)
+                    hexes = convert_comp_hexes(comp_id, raw_hexes)
                     for h in hexes:
                         h["name"] = aug_names.get(h["augment_id"], h["name"])
                     comp_augs += hexes
-                    comp_builds += convert_comp_builds(str(c["compId"]), dataj.comp_builds(c["compId"], version),
-                                                       hero_names)
+                    if fixed_patch:
+                        rows = _fetch_intel(f"DataJ {c['name']} 回合", lambda: intel.dataj_rows(
+                            raw_hexes, aug_names, fetched_at, comp_id), say)
+                        if rows is not None:
+                            stats_batches.append(('dataj', comp_id, rows))
                 except DatajError as e:
                     log.warning("阵容 %s 详情获取失败：%s", c["name"], e)
+                builds = _fetch_intel(f"DataJ {c['name']} 变阵", lambda: convert_comp_builds(
+                    str(c['compId']), dataj.comp_builds(c["compId"], version), hero_names), say)
+                if builds is not None:
+                    comp_builds[str(c['compId'])] = builds
             row, heroes = convert_comp(c, item_names, version, detail)
             for h in heroes:
-                if ref := hero_rows.get(str(h["hero_id"])):
+                if ref := hero_rows.get(str(h["hero_id"])) or pool_by_name.get(h['hero_name']):
                     h["hero_name"], h["cost"] = ref["name"], ref["cost"]
             comps.append(row)
             comp_heroes += heroes
+
+    if fixed_patch:
+        with httpx.Client(timeout=15, follow_redirects=True) as client:
+            if dj_data is not None:
+                rows = _fetch_intel('DataJ 全局强化', lambda: intel.load_dataj_global(
+                    client, version, aug_names, fetched_at), say)
+                if rows is not None:
+                    stats_batches.append(('dataj', '', rows))
+                    say(f'DataJ 全局强化 {len(rows)} 条')
+            rows = _fetch_intel('猫咪 TFT 强化', lambda: intel.load_maomi(
+                client, fixed_patch, tables['augments'], fetched_at), say)
+            if rows is not None:
+                stats_batches.append(('maomi', '', rows))
+                say(f'猫咪 TFT 强化 {len(rows)} 条')
+            community = _fetch_intel('TapTap 攻略', lambda: load_community(client, fixed_patch, fetched_at), say)
+            if community is not None:
+                tempo_profiles, candidates = community
+                say(f'TapTap 专题当季候选 {candidates} 篇，已核对运营攻略 {len(tempo_profiles)} 篇')
 
     if off_files is not None and not getattr(official, "offline", False):
         from jccbrain.data.archive import save_archive
@@ -304,6 +382,7 @@ def sync_season(db: GameDB, season: Season, *, official: off.OfficialClient | No
         say(f"官方原始数据已存档：{archive}")
 
     with db.transaction() as conn:
+        saved = conn.execute('SELECT game_version, stats_version FROM seasons WHERE season_id = ?', (sid,)).fetchone()
         for table in ("traits", "heroes", "hero_stars", "items", "augments", "mechanics", "aliases"):
             db.replace_table(conn, table, tables[table], sid)
         if off_files is not None:
@@ -312,17 +391,28 @@ def sync_season(db: GameDB, season: Season, *, official: off.OfficialClient | No
             if lineups:
                 db.replace_table(conn, "guides", guides, sid)
                 db.replace_table(conn, "guide_heroes", guide_heroes, sid)
-        if dj_data is not None:
+        else:
+            db.replace_table(conn, "unlock_conditions", convert_dataj_unlocks(dj_data.get("heroUnlock", [])), sid)
+            for table in ('encounters', 'guides', 'guide_heroes'):
+                db.replace_table(conn, table, [], sid)
+        if ranked is not None:
             db.replace_table(conn, "comps", comps, sid)
             db.replace_table(conn, "comp_heroes", comp_heroes, sid)
-            if details:
+            if details or (fixed_patch and saved and (saved['game_version'], saved['stats_version']) != (fixed_patch, version)):
                 db.replace_table(conn, "comp_augments", comp_augs, sid)
-                db.replace_table(conn, "comp_builds", comp_builds, sid)
-        else:  # 统计没更新，沿用上次的版本号
-            row = conn.execute("SELECT stats_version FROM seasons WHERE season_id = ?", (sid,)).fetchone()
-            version = row[0] if row else None
-        db.mark_synced(conn, season, off_version or version, datetime.now().isoformat(timespec="seconds"),
-                       stats_version=version, data_source=source)
+            if saved and saved['stats_version'] != version:
+                db.replace_table(conn, "comp_builds", [], sid)
+            for comp_id, builds in comp_builds.items():
+                db.replace_table(conn, "comp_builds", builds, sid, partition={"comp_id": comp_id})
+        for provider, comp_id, rows in stats_batches:
+            db.replace_table(conn, 'augment_stats', [{'patch': fixed_patch, **r} for r in rows], sid,
+                             partition={'patch': fixed_patch, 'source': provider, 'comp_id': comp_id})
+        if tempo_profiles is not None:
+            db.replace_table(conn, 'comp_tempo_profiles', [{'patch': fixed_patch, **r} for r in tempo_profiles], sid,
+                             partition={'patch': fixed_patch})
+        stats_version = version if ranked is not None else (saved['stats_version'] if saved else None)
+        db.mark_synced(conn, season, off_version or dataj_patch or version, datetime.now().isoformat(timespec="seconds"),
+                       stats_version=stats_version, data_source=source)
     if db.season_id != sid:
         db.use_season(sid)
     else:

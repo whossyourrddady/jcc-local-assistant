@@ -13,6 +13,11 @@ from test_seasons import FakeOfficial, LINEUP, S18
 
 
 STAT = {"use": 10, "week_use": 3, "collect": 2, "comment": 1, "stat_date": "20261022"}
+# 历史抓取的 URL 属于归档内容，离线重建不依赖现行在线接口。
+ARCHIVED_HOME_URL = "https://jcc.qq.com/ingame/"
+ARCHIVED_LINEUP_URL = ("https://game.gtimg.cn/images/lol/act/jkzlkauto/json/lineupJson/"
+                       "m19/2/18/lineup_detail_total_new.json")
+ARCHIVED_STAT_URL = "https://mlol.qt.qq.com/go/jgame/lineup_stat"
 
 
 class IngameOfficial(FakeOfficial):
@@ -122,11 +127,10 @@ class RawIngameOfficial(IngameOfficial):
     def __init__(self):
         super().__init__()
         self.raw_responses = {
-            off.INGAME_HOME: b'<script>ZMProjectConfig = {"lineup_way_id":"2"}</script>',
-            off.INGAME_LINEUP.format(season_num="19", way="2", mode="18"):
-                json.dumps({"lineup_list": self.ingame_lineups(S18.id)}).encode(),
+            ARCHIVED_HOME_URL: b'<script>ZMProjectConfig = {"lineup_way_id":"2"}</script>',
+            ARCHIVED_LINEUP_URL: json.dumps({"lineup_list": self.ingame_lineups(S18.id)}).encode(),
         }
-        self.raw_posts = [{"url": off.INGAME_STAT_URL,
+        self.raw_posts = [{"url": ARCHIVED_STAT_URL,
                            "request": {"mode": 6, "lineup_ids": [LINEUP["id"], "new"]},
                            "body": json.dumps({"result": 0, "data": [
                                {"lineup_id": LINEUP["id"], "use": 10, "week_use_num": 3,
@@ -149,10 +153,10 @@ def test_archive_keeps_raw_ingame_evidence_and_rebuilds(tmp_path, monkeypatch):
         manifest_before = manifest_path.read_bytes()
         manifest = json.loads(manifest_before)
         files = manifest["files"]
-        assert any(ref["url"] == off.INGAME_HOME for ref in files)
-        assert any(ref["url"].endswith("lineup_detail_total_new.json") for ref in files)
+        assert any(ref["url"] == ARCHIVED_HOME_URL for ref in files)
+        assert any(ref["url"] == ARCHIVED_LINEUP_URL for ref in files)
         post = next(ref for ref in files if ref["file"].startswith("lineup_stat.0.json."))
-        assert post["url"] == off.INGAME_STAT_URL
+        assert post["url"] == ARCHIVED_STAT_URL
         assert post["request"] == official.raw_posts[0]["request"]
         assert gzip.decompress((folder / post["file"]).read_bytes()) == official.raw_posts[0]["body"]
         snapshot = load_archive(tmp_path / "raw", S18.id, online["game_version"])

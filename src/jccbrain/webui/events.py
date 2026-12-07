@@ -61,7 +61,7 @@ class EventBus:
             if event_type == 'buy_projection' and isinstance(payload, dict) and payload.get('source'):
                 self._buy_fence = payload['source']
                 self._last_buy_payload = payload
-            if event_type in ("state", "advice", "hud", "buy_projection", "ai_projection"):
+            if event_type in ("state", "advice", "hud", "buy_projection", "ai_projection", "pc_chat"):
                 self._latest[event_type] = payload
                 return
             if event_type == "log":
@@ -216,6 +216,9 @@ class WebSink(ModeSink):
     def on_lock_changed(self) -> None:
         if self._status_getter:
             self._bus.emit('status', self._status_getter())
+
+    def on_pc_chat(self, chat) -> None:
+        self._bus.emit('pc_chat', chat)
 
     def on_watch_changed(self) -> None:
         if self._status_getter:

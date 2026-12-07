@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 import threading
 from time import perf_counter
 from collections import Counter
@@ -15,9 +16,10 @@ from jccbrain.data.db import GameDB, enabled_comp_sources
 from jccbrain.data.icons import IconCache
 from jccbrain.data.official import INGAME_SEASONS
 from jccbrain.engine.lifecycle import has_live_hud
-from jccbrain.engine.llm import LLMClient, PRESETS, apply_preset
+from jccbrain.engine.llm import LLMClient, PRESETS, api_key_for, apply_preset
 from jccbrain.engine.odds import PoolState, any_hit_per_roll, hit_odds, simulate_rolldown
 from jccbrain.modes import AssistantMode, AutoRollMode, AutopilotMode, ModeRunner, RollTarget
+from jccbrain.modes.pc_assistant import PcAssistantMode
 from jccbrain.modes.scout import own_view
 from jccbrain.core.models import Phase
 from jccbrain.core import comp_presets
@@ -65,8 +67,12 @@ _POINTS = [
 
 
 class Api:
-    def __init__(self, ctx: AppContext, bus: EventBus, *, hud=None):
+    def __init__(self, ctx: AppContext, bus: EventBus, *, hud=None, mode_types=_MODE_TYPES):
         self._ctx, self._bus = ctx, bus
+        self._mode_types = mode_types
+        self._pc_ui = PcAssistantMode in mode_types
+        self._pc_keys = None
+        self._companion = None
         self._lock = threading.RLock()
         # 命令串行化；等待模式线程退出时不持有 ctx 锁，允许 finished 回调读取状态。
         self._operation_lock = threading.RLock()
@@ -95,7 +101,7 @@ class Api:
                              on_buy_projection=self._on_buy_projection, on_ai_projection=self._on_ai_projection,
                              on_finished=self._on_finished, status_getter=self._status_data,
                              hud_callback=self._emit_hud, hud_visible=self._scout_hud_visible, toast_capable=self._scout_toast_capable)
-        if hud is not None:
+        if hud is not None and not self._pc_ui:
             hud.set_refresh(self._refresh_hud)
             if hasattr(hud, 'set_scout_notice'):
                 hud.set_scout_notice(self._scout_notice_shown, self._scout_notice_cancel)
@@ -230,6 +236,14 @@ class Api:
         if advice.target is not None and not self._closing.is_set():
             with self._lock:
                 self._icons.prefetch(advice.target.comp, advice.board)
+        if (isinstance(self._runner.mode, PcAssistantMode) and not self._runner.mode.replay
+                and hasattr(self._hud, 'set_enabled')):
+            hud = advice.pc_hud
+            if self._companion:
+                self._companion.compact = hud.get('mode') == 'roll_down_minimal'
+            marks = hud['shop'] if hud and preview and hud['frame'] == preview.frame else ()
+            hint = hud.get('top_hint')
+            self._hud.update(f'{advice.stage} · {hint}' if hint and advice.stage else '', marks)
         return ai_source
 
     def _serialized_advice(self, advice):
@@ -247,7 +261,7 @@ class Api:
             self._emit_hud_serial()
 
     def _emit_hud_serial(self):
-        if self._closing.is_set() or self._hud is None:
+        if self._closing.is_set() or self._hud is None or self._pc_ui:
             return
         mode = self._runner.mode
         scout = getattr(mode, 'scout', None)
@@ -279,6 +293,8 @@ class Api:
         current = self._runner.mode
         if current and current.key == mode and (expected is None or current is expected):
             self._finished_mode = current
+            if isinstance(current, PcAssistantMode) and hasattr(self._hud, 'set_enabled'):
+                self._hud.update('')
 
     def _status_data(self):
         with self._lock:
@@ -305,12 +321,17 @@ class Api:
                 'assistant_selection': ctx.assistant_selection(),
                 'buy_projection': serialize.buy_projection(projection) if projection else None,
                 'ai_projection': serialize.ai_projection(self._ai_projection) if self._ai_projection else None,
-                'modes': [{'key': cls.key, 'title': cls.title, 'acts': cls.acts} for cls in _MODE_TYPES],
+                'modes': [{'key': cls.key, 'title': cls.title, 'acts': cls.acts} for cls in self._mode_types],
                 'season': {'id': ctx.db.season_id, 'label': ctx.db.season.label,
-                           'rules_note': f'规则表沿用{source_name}，未核实' if rules.borrowed else ''},
-                'llm': {'enabled': ctx.settings.llm.enabled, 'preset': ctx.settings.llm.preset,
+                           'rules_note': (f'规则表沿用{source_name}，未核实' if rules.borrowed else
+                                          rules.note if rules.unit_unlocks else '')},
+                'llm': {'enabled': ctx.settings.llm.enabled and (not self._pc_ui or
+                        ctx.settings.llm.auto_scout_budget_usd > 0 or ctx.settings.llm.auto_strategy_budget_usd > 0),
+                        'preset': ctx.settings.llm.preset,
                         'preset_title': preset.title if preset else '自定义', 'model': ctx.settings.llm.model},
-                'dry_run': ctx.settings.actuator.dry_run, 'vision_backend': ctx.settings.vision.backend,
+                'dry_run': ctx.settings.actuator.dry_run,
+                'vision_backend': 'replay' if running and isinstance(mode, PcAssistantMode) and mode.replay
+                else ctx.settings.vision.backend,
                 'sources': self._source_flags(),
                 'comp_source_notice': ('三个数据源都已关闭，没有可推荐的阵容'
                                        if not enabled_comp_sources(ctx.settings.data) else
@@ -327,7 +348,10 @@ class Api:
                 'scout_unavailable_reason': (mode.scout.request_problem(self._last_state)
                     if running and getattr(mode, 'scout', None) else '请先启动辅助大脑'),
                 'economy_preference': ctx.settings.assistant.economy_preference,
+                'scoring_mode': ctx.settings.assistant.scoring_mode,
                 'hud': self._hud.status if self._hud else {'overlay': False, 'panel': False},
+                'pc_companion': self._companion.enabled if self._companion else False,
+                **({'pc_hotkeys': bool(self._pc_keys and self._pc_keys.enabled)} if self._pc_ui else {}),
             }
 
     def _emit_status(self):
@@ -354,7 +378,7 @@ class Api:
     def _selection_updated(self):
         """绝不持api锁等待mode锁；mode的sink会反向取api锁。"""
         mode = self._runner.mode
-        if isinstance(mode, AssistantMode):
+        if isinstance(mode, (AssistantMode, PcAssistantMode)):
             mode.refresh_selection()
         else:
             with self._state_lock:
@@ -433,6 +457,8 @@ class Api:
 
     def _shutdown(self):
         self._closing.set()
+        if self._pc_keys is not None:
+            self._pc_keys.stop()
         self._icons.close()
         self._window_drag.close()
         with self._operation_lock:
@@ -533,9 +559,9 @@ class Api:
     def hud_panel_toggle(self, on):
         return self._toggle_hud('panel', on)
 
-    def _start_mode(self, key, options=None, stop_current=False):
+    def _start_mode(self, key, options=None, stop_current=False, *, replay=None):
         with self._operation_lock:
-            cls = next((cls for cls in _MODE_TYPES if cls.key == key), None)
+            cls = next((cls for cls in self._mode_types if cls.key == key), None)
             if cls is None:
                 raise ValueError(f'未知的模式：{key}')
             self._boolean(stop_current)
@@ -570,6 +596,9 @@ class Api:
                     keep = self._integer(opts.get('keep', self._ctx.settings.autoroll.keep_gold), '保留金币', 0, 100)
                     maximum = self._integer(opts.get('max_rolls', self._ctx.settings.autoroll.max_rolls), '最多刷新次数', 1, 200)
                     mode = cls(self._ctx, sink, picked, keep, maximum)
+                elif cls is PcAssistantMode:
+                    record = self._boolean((options or {}).get('record', False))
+                    mode = cls(self._ctx, sink, replay=replay, record=record)
                 else:
                     mode = cls(self._ctx, sink)
             self._sink = sink
@@ -589,8 +618,171 @@ class Api:
             self._stop_runner()
             return self._emit_status()
 
+    def _pc_mode(self):
+        mode = self._runner.mode
+        if not isinstance(mode, PcAssistantMode) or mode.stopped or not self._runner.running:
+            raise ValueError('请先启动对局助手')
+        return mode
+
+    def _send_pc_chat(self, question):
+        if not isinstance(question, str) or not 1 <= len(question.strip()) <= 300:
+            raise ValueError('请输入 1 至 300 字的问题')
+        mode = self._pc_mode()
+        return mode.invoke(mode.coach.ask, question.strip())
+
+    @expose
+    def pc_chat_send(self, question):
+        return self._send_pc_chat(question)
+
+    @expose
+    def pc_ask(self, question=''):
+        if isinstance(question, str) and not question.strip():
+            question = '这回合最值得做什么？'
+        return self._send_pc_chat(question)
+
+    @expose
+    def pc_chat_state(self):
+        mode = self._pc_mode()
+        return mode.invoke(mode.coach.chat.view)
+
+    @expose
+    def pc_chat_cancel(self):
+        mode = self._pc_mode()
+        mode.invoke(mode.coach.chat.cancel)
+
+    @expose
+    def pc_chat_clear(self):
+        mode = self._pc_mode()
+        mode.invoke(mode.coach.chat.clear)
+
+    @expose
+    def pc_chat_apply_action(self, proposal_id):
+        mode = self._pc_mode()
+        mode.invoke(mode.confirm_proposal, proposal_id)
+
+    @expose
+    def pc_risk_mode(self, scoring):
+        mode = self._pc_mode()
+        mode.invoke(mode.set_risk, scoring)
+
+    @expose
+    def pc_hud(self, enabled):
+        enabled = self._boolean(enabled)
+        if not hasattr(self._hud, 'set_enabled'):
+            raise ValueError('当前窗口没有 Windows HUD')
+        if enabled and not isinstance(self._runner.mode, PcAssistantMode):
+            raise ValueError('先启动对局助手')
+        self._hud.set_enabled(enabled)
+        return self._emit_status()
+
+    @expose
+    def pc_rolldown(self, enabled):
+        mode = self._runner.mode
+        if not isinstance(mode, PcAssistantMode) or mode.stopped:
+            raise ValueError('先启动对局助手')
+        mode.request_rolldown(self._boolean(enabled))
+
+    @expose
+    def pc_companion(self, enabled):
+        if self._companion is None:
+            raise ValueError('此窗口没有独立伴随面板')
+        self._companion.enabled = self._boolean(enabled)
+        return self._emit_status()
+
+    @expose
+    def pc_label_unit(self, zone, index, frame, name=None):
+        import numpy as np
+        from jccbrain.vision.pc import PcVisionProvider
+
+        mode = self._runner.mode
+        if not isinstance(mode, PcAssistantMode) or mode.stopped or mode.snapshot is None:
+            raise ValueError('先启动助手并读取备战画面')
+        if name is None:
+            state = next((value for value in reversed(tuple(mode.unit_frames)) if value.frame == frame), None)
+            if zone not in ('board', 'bench') or state is None:
+                raise ValueError('画面已变动，请在当前备战画面重新选择棋子')
+            samples = state.raw['_unit_samples'][zone]
+            index = self._integer(index, '棋子编号', 0, len(samples) - 1)
+            if samples[index] is None:
+                raise ValueError('当前棋子没有可用的本地特征')
+            mode.label_sample = (zone, index, frame, samples[index])
+            return {'ready': True}
+        staged = mode.label_sample
+        if staged is None or staged[:3] != (zone, index, frame):
+            raise ValueError('请重新选择要标注的棋子')
+        hero = self._ctx.db.hero(name) if isinstance(name, str) else None
+        if hero is None or not hero.in_pool:
+            raise ValueError('请选择当季棋子名称')
+        vision = mode.vision
+        if not isinstance(vision, PcVisionProvider) or vision.reader is None:
+            raise ValueError('当前棋子没有可用的本地特征')
+        reader = vision.reader
+        reader.references.learn(hero.name, np.asarray(staged[3], dtype=np.float32))
+        mode.label_sample = None
+        return {'name': hero.name}
+
+    @expose
+    def pc_calibrate_preview(self):
+        import base64
+
+        import cv2
+
+        from jccbrain.vision.eye.image import load_regions, resize_w
+        from jccbrain.vision.eye.pc_reader import PROFILE
+        from jccbrain.vision.eye.win_capture import WinWindowCapture
+
+        if not self._pc_ui:
+            raise ValueError('当前窗口不是 Windows 对局助手')
+        capture = WinWindowCapture(self._ctx.locator)
+        try:
+            frame, _ = capture.grab()
+            ok, encoded = cv2.imencode('.jpg', resize_w(frame, 960), [cv2.IMWRITE_JPEG_QUALITY, 74])
+            if not ok:
+                raise ValueError('无法生成本地校准预览')
+            return {'image': 'data:image/jpeg;base64,' + base64.b64encode(encoded).decode('ascii'),
+                    'regions': {name: [region.x, region.y, region.w, region.h]
+                                for name, region in load_regions(str(PROFILE)).items()}}
+        finally:
+            capture.close()
+
+    @expose
+    def pc_hotkeys(self, enabled):
+        enabled = self._boolean(enabled)
+        if not self._pc_ui:
+            raise ValueError('当前窗口没有 Windows 快捷键')
+        if enabled and self._pc_keys is None:
+            from jccbrain.webui.win_hotkeys import WinHotkeys
+
+            self._pc_keys = WinHotkeys(self._pc_hotkey_action)
+        if self._pc_keys is not None:
+            self._pc_keys.start() if enabled else self._pc_keys.stop()
+        return self._emit_status()
+
+    def _pc_hotkey_action(self, number):
+        if self._closing.is_set() or not isinstance(self._runner.mode, PcAssistantMode) or not self._runner.running:
+            return
+        if number == 8:
+            mode = self._runner.mode
+            if mode.replay or mode.snapshot is None or mode.coach.chat.quiet:
+                return
+            if self._companion and self._companion.focus_chat():
+                self._emit_status()
+            else:
+                self._bus.emit('pc_chat_focus', {'window': 'main'})
+        elif number == 9:
+            self.pc_hud(not self._hud.status['overlay'])
+        elif number == 10:
+            snapshot = self._runner.mode.snapshot
+            if snapshot and snapshot[2].target:
+                target = snapshot[2].target.comp.id
+                self.lock_comp_for_game(target if self._ctx.game_lock_id != target else '')
+
     @expose
     def scout_now(self):
+        if self._pc_ui:
+            mode = self._pc_mode()
+            mode.invoke(mode.start_scout)
+            return {'queued': True}
         with self._lock:
             mode = self._runner.mode
             if not self._runner.running or not isinstance(mode, AssistantMode) or not mode.scout:
@@ -660,6 +852,9 @@ class Api:
 
     def _save_settings(self, values, stop_current=False):
         self._boolean(stop_current)
+        data = values.get('data') if isinstance(values, dict) else None
+        if self._pc_ui and isinstance(data, dict) and settings_schema.ARCHIVE_FIELDS & data.keys():
+            raise ValueError('Windows 版固定使用 DataJ 基础资料和阵容')
         with self._operation_lock:
             with self._lock:
                 previous_hud = asdict(self._ctx.settings.hud)
@@ -688,11 +883,11 @@ class Api:
                     if previous_default and not self._ctx.enabled_comp(previous_default):
                         messages.append('阵容来源已关闭，默认锁定保留但暂不可用：' + previous_default)
                     mode = self._runner.mode
-                    if mode and not isinstance(mode, AssistantMode):
+                    if mode and not isinstance(mode, (AssistantMode, PcAssistantMode)):
                         mode.tracker.reset()
                     with self._state_lock:
                         state = self._last_state
-                if isinstance(mode, AssistantMode):
+                if isinstance(mode, (AssistantMode, PcAssistantMode)):
                     self._selection_updated()
                 elif state is not None:
                     selection = self._ctx.assistant_selection()
@@ -779,8 +974,10 @@ class Api:
         on = self._boolean(on)
         with self._lock:
             cfg = self._ctx.settings.llm
-            if on and not (cfg.api_key and cfg.model):
+            if on and not (cfg.model and api_key_for(cfg)):
                 raise ValueError('还没填 API Key / 模型：设置 → 大模型')
+            if self._pc_ui and on and not (cfg.auto_scout_budget_usd > 0 or cfg.auto_strategy_budget_usd > 0):
+                raise ValueError('请在大模型设置中填写自动侦察或仲裁预算')
             cfg.enabled = on
             self._ctx.settings.save()
             self._ctx.reset_llm()
@@ -812,6 +1009,17 @@ class Api:
         client = LLMClient(cfg)
         try:
             return client.ping()
+        finally:
+            client._http.close()
+
+    @expose
+    def llm_models(self, values=None):
+        with self._lock:
+            cfg = (settings_schema._prepare(self._ctx.settings, {'llm': values.get('llm', {})}, self._ctx.db).llm
+                   if values is not None else deepcopy(self._ctx.settings.llm))
+        client = LLMClient(cfg)
+        try:
+            return client.list_models()
         finally:
             client._http.close()
 
@@ -849,6 +1057,8 @@ class Api:
     @expose
     def set_source(self, which, on):
         on = self._boolean(on)
+        if self._pc_ui:
+            raise ValueError('Windows 版固定使用 DataJ 基础资料和阵容')
         if which not in ('official', 'ingame', 'dataj'):
             raise ValueError(f'未知的数据源：{which}')
         with self._operation_lock:
@@ -865,8 +1075,6 @@ class Api:
                     raise ValueError('正在同步')
                 if self._closing.is_set():
                     raise ValueError('窗口正在关闭')
-                if not enabled_comp_sources(self._ctx.settings.data):
-                    raise ValueError('至少要选一个数据源')
                 path, season_id = self._ctx.db.path, self._ctx.db.season_id
                 self._syncing = True
                 self._sync_thread = threading.Thread(target=self._sync_worker, args=(path, season_id, details, all_seasons),
@@ -891,9 +1099,8 @@ class Api:
                                if done else '所有赛季都是最新的')
                 else:
                     stats = self._ctx.sync(details, progress, db=db)
-                    source = '官方资料库' if stats['data_source'] == 'official' else 'dataj'
-                    message = (f"同步完成：{stats['season']}，版本 {stats['game_version']}（基础数据：{source}），"
-                               f"{stats['heroes']} 个英雄，{stats['guides']} 套官方攻略，{stats['comps']} 套 dataj 阵容")
+                    message = (f"DataJ 同步完成：{stats['season']}，版本 {stats['stats_version']}，"
+                               f"{stats['heroes']} 种商店弈子，{stats['comps']} 套阵容")
                 if not self._closing.is_set():
                     with self._lock:
                         # 同步连接已恢复当前赛季并加载缓存；不在界面锁内重复解析。
@@ -943,6 +1150,21 @@ class Api:
             if comp is None:
                 raise ValueError('找不到阵容')
             return serialize.comp_detail(comp, self._ctx.db)
+
+    @expose
+    def dataj_card(self, id):
+        import base64
+
+        from jccbrain.webui.comp_detail import dataj_card_path
+
+        with self._lock:
+            comp = self._ctx.enabled_comp(id, raw=True)
+            if not comp or comp.source != 'dataj' or not comp.game_version:
+                raise ValueError('请选择带版本的 DataJ 阵容')
+            path = dataj_card_path(comp, self._ctx.db)
+        if not path.is_file():
+            raise ValueError('当前版本暂无本地一图流')
+        return 'data:image/png;base64,' + base64.b64encode(path.read_bytes()).decode('ascii')
 
     @expose
     def lock_comp_for_game(self, id):
@@ -1007,6 +1229,8 @@ class Api:
             return self._hero_options()
 
     def _odds_input(self, rows, level, use_live):
+        if not self._ctx.rules.pool_odds_available:
+            raise ValueError('本赛季需要当局解锁状态及卡池权重，暂无法计算单卡概率')
         level = self._integer(level, '等级', 1, 10)
         self._boolean(use_live)
         with self._state_lock:
@@ -1108,6 +1332,19 @@ class Api:
 
     @expose
     def check_vision(self):
+        if sys.platform == 'win32' and self._ctx.settings.vision.backend == 'pyeye':
+            from jccbrain.vision.eye.capture import CaptureError
+            from jccbrain.vision.eye.win_capture import WinWindowCapture, has_visible_content
+
+            capture = WinWindowCapture(self._ctx.locator)
+            try:
+                for _ in range(2):
+                    frame, window = capture.grab()
+                    if not has_visible_content(frame):
+                        raise CaptureError('游戏窗口当前画面没有可辨内容，请进入大厅后重试')
+            finally:
+                capture.close()
+            return {'summary': f'WGC 已连续读取游戏客户区 {frame.shape[1]} × {frame.shape[0]}（{window.owner}）', 'shop': []}
         with self._lock:
             self._ctx.vision.start()
             state = self._ctx.vision.read()
@@ -1140,9 +1377,14 @@ class Api:
 
     @expose
     def choose_replay(self):
+        if self._pc_ui and self._runner.running:
+            raise ValueError('请先停止助手，再打开局势回放')
         path = self._choose_file(replay=True)
         if path is None:
             return None
+        if self._pc_ui:
+            self._start_mode('assistant', replay=path)
+            return path
         with self._operation_lock:
             self._stop_runner()
             with self._lock:

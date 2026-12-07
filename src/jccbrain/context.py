@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from dataclasses import replace
 from functools import cached_property
 
 from jccbrain.actuator.executor import Executor, create_executor
@@ -13,6 +14,7 @@ from jccbrain.actuator.layout import Layout
 from jccbrain.actuator.safety import SafetyGuard
 from jccbrain.actuator.window import WindowLocator
 from jccbrain.core.rules import SetRules, rules_for_season
+from jccbrain.core.seasons import DATAJ_SEASONS, MUSIC_SEASON_ID
 from jccbrain.core.settings import Settings
 from jccbrain.data.db import GameDB, enabled_comp_sources
 from jccbrain.engine.advisor import HeuristicAdvisor
@@ -84,7 +86,10 @@ class AppContext:
 
     @cached_property
     def rules(self) -> SetRules:
-        return rules_for_season(self.db.season)
+        rules = rules_for_season(self.db.season, self.db.game_version)
+        if not rules.unit_unlocks and any(hero.unlock_conditions for hero in self.db.heroes.values()):
+            return replace(rules, unit_unlocks=True)
+        return rules
 
     @cached_property
     def scout(self) -> ScoutBook:
@@ -138,6 +143,8 @@ class AppContext:
             self.db.reload()
         else:
             self.db.reload_from(loaded)
+        self.__dict__.pop("rules", None)
+        self.advisor.rules = self.rules
         self.advisor.reload()
 
     def switch_season(self, season_id: str) -> None:
@@ -164,70 +171,63 @@ class AppContext:
 
     def sync(self, details: bool = True, progress=None, season_id: str | None = None,
              db: GameDB | None = None) -> dict:
-        """同步一个赛季；官网/微社区共用完整官方快照，来源开关控制消费渠道。"""
+        """同步 DataJ 赛季图鉴与实战统计。"""
         from jccbrain.core.seasons import season
         from jccbrain.data.dataj import DatajClient
-        from jccbrain.data.official import OfficialClient
         from jccbrain.data.sync import SyncError, sync_season
 
         d = self.settings.data
-        if not enabled_comp_sources(d):
-            raise SyncError('至少要选一个数据源')
         target = db or self.db
         s = target.season if season_id is None else season(season_id, target.catalog())
+        if s.dataj_set is None:
+            raise SyncError(f'DataJ 暂未覆盖「{s.label}」')
         same = s.id == d.season_id
-        official = OfficialClient() if d.source_official or d.source_ingame else None
-        # 赛季没有 dataj 数据时 sync_season 会提示并跳过
-        dataj = DatajClient(d.base_url, s.dataj_set or 0, d.request_interval_s) if d.source_dataj else None
+        dataj = DatajClient(d.base_url, s.dataj_set, d.request_interval_s)
         try:
-            return sync_season(target, s, official=official, dataj=dataj,
-                               official_version=(d.official_version if same else "") or None,
-                               dataj_version=(d.game_version if same else "") or None,
-                               details=details, progress=progress)
+            stats = sync_season(target, s, dataj=dataj, dataj_version=(d.game_version if same else "") or None,
+                                details=details, progress=progress)
+            target.save_catalog(list(DATAJ_SEASONS))
+            return stats
         finally:
-            for c in (official, dataj):
-                if c:
-                    c.close()
+            dataj.close()
 
-    def seasons_needing_sync(self, db: GameDB | None = None) -> list[tuple[str, str | None, str | None]]:
-        """需要同步的赛季：没同步过，或官方资料库有新版本。返回 [(season_id, 本地版本, 官方最新版本)]。
-
-        只读官方版本索引，不下载数据文件；官网和微社区均关闭时只返回没同步过的赛季。
-        """
-        from jccbrain.data.official import OfficialClient, OfficialError
+    def seasons_needing_sync(self, db: GameDB | None = None, *, current_only: bool = False) -> list[tuple[str, str | None, str | None]]:
+        """检查 DataJ 版本索引。返回 [(赛季, 本地统计版本, DataJ 最新统计版本)]。"""
+        from jccbrain.data.dataj import DatajClient, DatajError
 
         target = db or self.db
         synced = target.synced_seasons()
         d = self.settings.data
-        official = OfficialClient() if d.source_official or d.source_ingame else None
         out = []
-        try:
-            if official:
-                try:
-                    target.save_catalog(official.season_tabs())
-                except OfficialError:
-                    pass
-            for s in target.catalog():
-                local = (synced.get(s.id) or {}).get("game_version")
-                newest = official.newest_version(s) if official else None
-                if local is None or (newest and newest != local):
-                    out.append((s.id, local, newest))
-        finally:
-            if official:
-                official.close()
+        for s in DATAJ_SEASONS:
+            if current_only and s.id != target.season_id:
+                continue
+            row = synced.get(s.id) or {}
+            local = row.get('stats_version')
+            client = DatajClient(d.base_url, s.dataj_set, d.request_interval_s)
+            try:
+                newest = client.latest_version()
+            except DatajError as exc:
+                log.warning('DataJ %s 版本检查失败：%s', s.label, exc)
+                continue
+            finally:
+                client.close()
+            stale_intel = s.id == MUSIC_SEASON_ID and row.get('game_version') and target.intel_due(
+                s.id, row['game_version'], True)
+            if newest and (row.get('data_source') != 'dataj' or local != newest or stale_intel):
+                out.append((s.id, local, newest))
         return out
 
     def sync_all_seasons(self, details: bool = True, progress=None, only_needed: bool = True,
                          db: GameDB | None = None) -> list[str]:
-        """同步官网列出的全部赛季（默认只同步没同步过或有新版本的）。单个赛季失败不影响其他赛季。返回同步了的赛季。"""
+        """同步有 DataJ 版本索引的赛季。"""
+        from jccbrain.data.sync import SyncError
+
         say = progress or (lambda m: log.info(m))
-        if not enabled_comp_sources(self.settings.data):
-            from jccbrain.data.sync import SyncError
-            raise SyncError('至少要选一个数据源')
         target = db or self.db
         current = target.season_id
         todo = ([sid for sid, _, _ in self.seasons_needing_sync(target)] if only_needed
-                else [s.id for s in target.catalog()])
+                else [s.id for s in DATAJ_SEASONS])
         if not todo:
             say("所有赛季都是最新的，不需要同步")
         done = []
@@ -235,7 +235,7 @@ class AppContext:
             try:
                 self.sync(details, progress, season_id=sid, db=target)
                 done.append(sid)
-            except Exception as e:  # noqa: BLE001 - 一个赛季失败不影响其他赛季
+            except SyncError as e:
                 log.warning("赛季 %s 同步失败：%s", sid, e)
                 say(f"赛季 {sid} 同步失败：{e}")
         target.use_season(current)

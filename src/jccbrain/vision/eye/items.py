@@ -4,19 +4,23 @@ from __future__ import annotations
 import json
 import logging
 import math
+import sys
 import threading
 import time
-import uuid
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import cv2
 import numpy as np
 
 from jccbrain.core import paths
-from jccbrain.vision.eye.capture import load_image, warm_decoder
+from jccbrain.data.structure import removes_equipment
+from jccbrain.vision.eye.capture import CaptureError, load_image, warm_decoder
 from jccbrain.vision.eye.digits import read_digits
-from jccbrain.vision.eye.image import hsv_image
+from jccbrain.vision.eye.image import Region, hsv_image
 
 log = logging.getLogger(__name__)
 CATALOG = Path(__file__).with_name("item_catalog.json")
@@ -39,6 +43,15 @@ UNKNOWN_SCORE = .90
 # 全部53个拆卸器格最低0.993649，其他319个已知/未知装备格最高0.434990。
 # 取两者之间0.72；51个非模板帧（含变暗遮罩）只用于验证，不加入模板。
 EXTRA_SCORE = .72
+BADGE_MASK = np.ones((16, 16, 3), dtype=bool)
+BADGE_MASK[:5, :5] = False
+BADGE_MASK = BADGE_MASK.ravel()
+# The Windows counter touches the top-left edge of the artwork.
+PC_BADGE_MASK = np.ones((16, 16, 3), dtype=bool)
+PC_BADGE_MASK[:7, :7] = False
+PC_BADGE_MASK = PC_BADGE_MASK.ravel()
+# Small and partly obscured PC icons can match unrelated blue artwork above NAME_SCORE.
+PC_NAME_SCORE = .72
 
 
 def season_key(value) -> str:
@@ -62,7 +75,15 @@ def masked_icon_vector(patch: np.ndarray) -> np.ndarray:
     return icon_vector(image)
 
 
+def _visible_art(vectors: np.ndarray, mask: np.ndarray = BADGE_MASK) -> np.ndarray:
+    visible = vectors[..., mask]
+    visible -= visible.mean(axis=-1, keepdims=True)
+    return visible / np.maximum(np.linalg.norm(visible, axis=-1, keepdims=True), 1e-6)
+
+
 class ItemCatalog:
+    _cache_shared_art = False
+
     def __init__(self, season_id: str, entries: list[dict], directory: Path):
         self.season_id = season_key(season_id)
         self.entries = [dict(row) for row in entries if row.get("name")]
@@ -82,6 +103,7 @@ class ItemCatalog:
             # 名字仍取传入数据库。新官方 season_id / 旧 set_id 两种接口都能读。
             pictures = {r["id"]: r.get("picture") for r in bundled["items"]} if sid == bundled["season_id"] else {}
             entries = [{"id": item.id, "name": item.name, "kind": item.kind,
+                        "removes_equipment": removes_equipment(item.kind, getattr(item, 'description', '')),
                         "picture": getattr(item, "picture", None) or pictures.get(str(item.id))}
                        for item in getattr(db, "items", {}).values()]
         return cls(sid, entries, directory or paths.var_dir() / "item_icons")
@@ -93,15 +115,19 @@ class ItemCatalog:
 
     def load_cached(self) -> None:
         loaded, vectors = [], []
+        self._cached_art = set()
         for entry in self.entries:
             file = self.file(entry)
             if not file.is_file():
                 continue
             try:
-                vectors.append(icon_vector(load_image(file), inset=0))
-                loaded.append(entry)
-            except Exception as error:
+                art = load_image(file)
+            except (OSError, CaptureError, cv2.error) as error:
                 log.warning("装备图标不可读 %s: %s", file.name, error)
+                continue
+            self._cached_art.add(sha256(art).digest())
+            vectors.append(icon_vector(art, inset=0))
+            loaded.append(entry)
         self.loaded = loaded
         self.matrix = np.stack(vectors) if vectors else np.empty((0, 768), np.float32)
 
@@ -110,37 +136,44 @@ class ItemCatalog:
         import httpx
 
         ready = {r['id'] for r in self.loaded}
-        missing = [r for r in self.entries if r.get("picture") and r['id'] not in ready]
+        urls = Counter(row.get('picture') for row in self.entries)
+        missing = [row for row in self.entries if row.get('picture') and row['id'] not in ready
+                   and (self._cache_shared_art or urls[row['picture']] == 1)]
         if not missing:
             return
         self.directory.mkdir(parents=True, exist_ok=True)
-        warm_decoder()      # 线程池里并发首次访问 Quartz 符号会偶发 KeyError
+        if sys.platform == 'darwin':
+            warm_decoder()  # 线程池首次并发解析 Quartz 符号时偶发失败
         offline = threading.Event()
-        with httpx.Client(timeout=15, follow_redirects=True) as client:
+        with (httpx.Client(timeout=15, follow_redirects=True) as client,
+              TemporaryDirectory(dir=self.directory) as staging):
             def fetch(row):
                 if offline.is_set():
-                    return
+                    return None
                 try:
                     response = client.get(row["picture"])
                     response.raise_for_status()
-                except Exception as error:
-                    if isinstance(error, httpx.TransportError):
+                except httpx.HTTPError as error:
+                    if isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout)):
                         # 离线时只等待已发出的至多4个请求，不给158个缺图逐批等超时。
                         offline.set()
                     log.warning("装备图标下载失败（网络）%s: %s", row["name"], error)
-                    return
-                temporary = self.directory / (self.file(row).stem + '.' + uuid.uuid4().hex + '.tmp')
+                    return None
+                destination = self.file(row)
+                temporary = Path(staging) / destination.name
                 try:
                     temporary.write_bytes(response.content)
-                    # 验证 CoreGraphics 能解码后才发布缓存，失败不会留下坏的 .png。
-                    load_image(temporary)
-                    temporary.replace(self.file(row))
-                except Exception as error:
+                    return sha256(load_image(temporary)).digest(), temporary, destination
+                except (OSError, CaptureError, cv2.error) as error:
                     log.warning("装备图标下载失败（本地写入/解码）%s: %r", row["name"], error)
-                finally:
-                    temporary.unlink(missing_ok=True)
+                    return None
             with ThreadPoolExecutor(max_workers=4, thread_name_prefix="item-icons") as pool:
-                list(pool.map(fetch, missing))
+                fetched = [result for result in pool.map(fetch, missing) if result is not None]
+            # Some entries have different IDs but are served the same pixels.
+            art_counts = Counter(art for art, _, _ in fetched)
+            for art, temporary, destination in fetched:
+                if self._cache_shared_art or (art not in self._cached_art and art_counts[art] == 1):
+                    temporary.replace(destination)
         self.load_cached()
 
 
@@ -151,6 +184,34 @@ def _rect(x, y, size) -> tuple[int, int, int, int]:
 def bench_slots(image: np.ndarray) -> list[tuple[int, int, int, int]]:
     h, w = image.shape[:2]
     return [r for i in range(10) if (r := _rect(.0113 * w, (.1144 + i * .0592) * h, .052 * h))[3] < .8 * h]
+
+
+def _gold_pixels(patch):
+    hue, saturation, value = hsv_image(patch)
+    return (hue >= 20) & (hue <= 70) & (saturation > .3) & (value > .08)
+
+
+def pc_bench_slots(image: np.ndarray, region: Region) -> list[tuple[int, tuple[int, int, int, int]]]:
+    """Locate occupied cells using the four bezel edges of the 16:9 PC tray."""
+    x0, y0, x1, y1 = region.px(image)
+    source = image[y0:y1, x0:x1]
+    scale = image.shape[0] / 1080
+    # At 1080p the PC tray advances 54px per cell. Colour alone misses grey bezels.
+    left, side = round(30 * image.shape[1] / 1920) - x0, round(44 * scale)
+    step, search, trim = max(1, round(scale)), max(2, round(5 * scale)), max(2, round(8 * scale))
+    vertical = cv2.absdiff(source[:, 2 * step:], source[:, :-2 * step]).max(axis=2) >= 16
+    horizontal = cv2.absdiff(source[2 * step:], source[:-2 * step]).max(axis=2) >= 16
+    rects = []
+    for slot in range(10):
+        top = round((198 + 54 * slot) * scale) - y0
+        xs, ys = slice(left + trim, left + side - trim), slice(top + trim, top + side - trim)
+        sides = [vertical[ys, x - step - search:x - step + search + 1].mean(axis=0).max()
+                 for x in (left, left + side)]
+        sides += [horizontal[y - step - search:y - step + search + 1, xs].mean(axis=1).max()
+                  for y in (top, top + side)]
+        if sum(sides) >= 3.2:
+            rects.append((slot, (x0 + left, y0 + top, x0 + left + side, y0 + top + side)))
+    return rects
 
 
 def unit_slots(bar) -> list[tuple[int, int, int, int]]:
@@ -166,8 +227,7 @@ def _crop(image, rect):
 def gold_frame(patch: np.ndarray | None, window_height: int = 1136) -> float:
     if patch is None:
         return 0.
-    h, s, v = hsv_image(patch)
-    gold = (h >= 20) & (h <= 70) & (s > .3) & (v > .08)
+    gold = _gold_pixels(patch)
     edge, corner = max(1, round(4 * window_height / 1136)), max(1, round(4 * window_height / 1136))
     top, left = gold[:edge, corner:-corner], gold[corner:-corner, :edge]
     n = top.shape[1] + left.shape[0]
@@ -205,12 +265,32 @@ def badge_number(patch: np.ndarray, window_height: int = 1136) -> int | None:
     if gold.mean() < .65:
         return None
     digit = patch[round(7 / 60 * h):round(.40 * h), round(5 / 60 * w):round(.35 * w)]
+    return _read_badge(digit, window_height)
+
+
+def _read_badge(digit: np.ndarray, window_height: int) -> int | None:
     inverted = 255 - digit.max(2)
     _, mask = cv2.threshold(inverted, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
     pad = max(1, round(3 * window_height / 1136))
     mask = cv2.copyMakeBorder(mask, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=0)
     text = read_digits(np.repeat(mask[:, :, None], 3, 2), window_height)
     return int(text) if text.isdigit() else None
+
+
+def _pc_badge(patch: np.ndarray, window_height: int) -> tuple[bool, int | None]:
+    h, w = patch.shape[:2]
+    panel = patch[:round(.30 * h), :round(.29 * w)]
+    # The mask still applies when compression or partial occlusion makes the digit unreadable.
+    present = _gold_pixels(panel).mean() >= .65
+    return present, _read_badge(panel, window_height) if present else None
+
+
+def _pc_icon_vectors(image: np.ndarray, rect) -> np.ndarray:
+    x0, y0, x1, y1 = rect
+    shift = max(1, round(.06 * (x1 - x0)))
+    return np.stack([icon_vector(image[y0 + dy:y1 + dy, x0 + dx:x1 + dx], inset)
+                     for dx in (-shift, 0, shift) for dy in (-shift, 0, shift)
+                     for inset in (0., .08, .12)])
 
 
 class ItemReader:
@@ -245,14 +325,39 @@ class ItemReader:
     def reset(self):
         self.unknown.clear()
 
-    def identify(self, patch: np.ndarray, rect, shape, slot: int, bench: bool = False) -> dict:
-        vector = icon_vector(patch)
+    def _credible(self, scores: np.ndarray, minimum: float = NAME_SCORE) -> dict | None:
+        order = np.argsort(scores)[::-1]
+        if scores[order[0]] >= minimum and (len(order) == 1 or scores[order[0]] - scores[order[1]] >= NAME_MARGIN):
+            return self.catalog.loaded[order[0]]
+        return None
+
+    def _pc_match(self, image: np.ndarray, rect, vector: np.ndarray, badge: bool) -> dict | None:
+        matrix = self.catalog.matrix
+        if not badge and (match := self._credible(matrix @ vector, PC_NAME_SCORE)) is not None:
+            return match
+        vectors = _pc_icon_vectors(image, rect)
+        if badge:
+            matrix = _visible_art(matrix, PC_BADGE_MASK)
+            vectors = _visible_art(vectors, PC_BADGE_MASK)
+        # Compare each competing identity at its own best alignment.
+        scores = cv2.gemm(matrix, vectors, 1, None, 0, flags=cv2.GEMM_2_T).max(axis=1)
+        return self._credible(scores, PC_NAME_SCORE)
+
+    def identify(self, patch: np.ndarray, rect, shape, slot: int, bench: bool = False,
+                 *, pc_image: np.ndarray | None = None) -> dict:
+        vector = icon_vector(patch, 0. if pc_image is not None else .08)
+        if pc_image is not None:
+            badge_visible, badge = _pc_badge(patch, shape[0])
+        else:
+            badge = badge_number(patch, shape[0]) if bench else None
         match, extra, feature = None, False, None
-        if len(self.catalog.loaded):
-            scores = self.catalog.matrix @ vector
-            order = np.argsort(scores)[::-1]
-            if scores[order[0]] >= NAME_SCORE and (len(order) == 1 or scores[order[0]] - scores[order[1]] >= NAME_MARGIN):
-                match = self.catalog.loaded[order[0]]
+        if self.catalog.loaded:
+            if pc_image is not None:
+                match = self._pc_match(pc_image, rect, vector, badge_visible)
+            else:
+                match = self._credible(self.catalog.matrix @ vector)
+                if match is None and badge is not None:
+                    match = self._credible(_visible_art(self.catalog.matrix) @ _visible_art(vector))
         if match is None and self.extra_loaded:
             feature = masked_icon_vector(patch)
             scores = self.extra_matrix @ feature
@@ -278,20 +383,26 @@ class ItemReader:
         x0, y0, x1, y1 = rect
         out = {"slot": slot, "name": name, "kind": kind,
                "x": (x0 + x1) / 2 / shape[1], "y": (y0 + y1) / 2 / shape[0]}
-        if bench and (badge := badge_number(patch, shape[0])) is not None:
+        if match and not extra:
+            out['id'] = match['id']
+        if match and match.get('removes_equipment'):
+            out['removes_equipment'] = True
+        if badge is not None:
             out["badge"] = badge
             # 用户已确认拆卸器角标表示持有数量；其他未知角标不猜语义。
-            if name == '装备拆卸器':
+            if out.get('removes_equipment'):
                 out['count'] = badge
         return out
 
-    def bench(self, image: np.ndarray) -> list[dict]:
+    def bench(self, image: np.ndarray, region: Region | None = None) -> list[dict]:
         start = time.perf_counter()
         found = []
-        for i, rect in enumerate(bench_slots(image)):
+        slots = pc_bench_slots(image, region) if region is not None else enumerate(bench_slots(image))
+        for i, rect in slots:
             patch = _crop(image, rect)
-            if gold_frame(patch, image.shape[0]) >= GOLD_LIMIT:
-                found.append(self.identify(patch, rect, image.shape, i, bench=True))
+            if patch is not None and (region is not None or gold_frame(patch, image.shape[0]) >= GOLD_LIMIT):
+                found.append(self.identify(patch, rect, image.shape, i, bench=True,
+                                           pc_image=image if region is not None else None))
         self.last_ms = (time.perf_counter() - start) * 1000
         return found
 

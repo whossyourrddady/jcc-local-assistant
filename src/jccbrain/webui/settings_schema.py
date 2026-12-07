@@ -15,6 +15,7 @@ LABELS = {
     'unit_learning_interval_s': ('自动查看最小间隔秒数', None),
     'unit_learning_min_timer': ('学习开始最少剩余秒数', None),
     "economy_preference": ("运营偏好", ["adaptive", "health", "economy"]),
+    'scoring_mode': ('名次效用', ['climb_master', 'linear_avp', 'tournament_top1']),
     "schedule": ("侦察调度", ["key_rounds", "every_round"]),
     "augment_selection": ("海克斯选择", ["manual", "auto"]),
     "rounds": ("自动侦察回合（逗号分隔）", None),
@@ -30,11 +31,17 @@ LABELS = {
     "auto_sync": ("打开时自动同步缺失/有新版本的赛季", None), "source_dataj": ("阵容来源：dataj.cc（阵容统计）", None),
     "official_version": ("官方资料库版本（空=最新）", None),
     "fetch_comp_details": ("同步阵容详情", None), "request_interval_s": ("请求间隔 s", None),
-    "enabled": ("启用", None), "preset": ("档位", ["fast", "balanced", "deep", "custom"]), "provider": ("协议", ["openai", "anthropic"]), "api_key": ("API Key", None),
+    "enabled": ("启用", None), "preset": ("档位", [*PRESETS, "custom"]), "provider": ("协议", ["openai", "anthropic"]), "api_key": ("API Key", None),
     "model": ("模型", None), "timeout_s": ("超时 s", None), "min_interval_s": ("最小间隔 s", None),
+    "service_tier": ("OpenAI 服务档", ["", "default", "fast"]),
+    "manual_budget_usd": ("每日手动咨询预算（美元）", None),
+    "auto_scout_budget_usd": ("每日 AI 侦察预算（美元）", None),
+    "auto_strategy_budget_usd": ("每日 AI 仲裁预算（美元）", None),
+    "manual_input_rate": ("自定义输入单价（美元／百万 Token）", None),
+    "manual_output_rate": ("自定义输出单价（美元／百万 Token）", None),
     "max_tokens": ("最大输出 token（含思考）", None),
-    "reasoning_effort": ("思考强度", ["", "low", "high", "max"]),
-    "reasoning_effort_augment": ("海克斯回合思考强度", ["", "low", "high", "max"]),
+    "reasoning_effort": ("思考强度", ["", "none", "low", "medium", "high", "xhigh", "max"]),
+    "reasoning_effort_augment": ("海克斯回合思考强度", ["", "none", "low", "medium", "high", "xhigh", "max"]),
     "json_mode": ("JSON 输出模式", None),
     "dry_run": ("演练模式（只记录不点击）", None), "window_owner": ("游戏窗口进程名", None),
     "click_delay_ms": ("操作间隔 ms", None), "drag_steps": ("拖动步数", None), "jitter_px": ("随机偏移 px", None),
@@ -49,22 +56,24 @@ LABELS = {
 }
 
 HIDDEN = {'season_id'}
+ARCHIVE_FIELDS = {'source_official', 'source_ingame', 'source_dataj', 'official_version'}
 
 SECTIONS = [('vision', '视觉'), ('data', '数据'), ('llm', '大模型'), ('actuator', '操作'), ('autoroll', '自动D牌'), ('hud', 'HUD'), ('assistant', '辅助大脑'), ('scout', '侦察'), ('autopilot', '全自动托管')]
 
 NOTES = {
     'vision': '棋子身份学习：off关闭，record仅记录待分析，auto在空闲时查看并学习；仅辅助大脑运行时启用，继承顶部全局演练（或托管页的执行方式）。',
-    'data': '来源开关即时控制阵容浏览和推荐。官网或微社区任一开启，同步都会保存两个渠道的完整官方快照，'
-            '基础资料以官方为准；微社区热度不代表胜率。微社区目前仅支持自然之力。',
+    'data': 'DataJ 提供游戏图鉴、阵容和强化统计。当前赛季也会同步猫咪 TFT 和 TapTap 的同版本资料。',
     'scout': '自动侦察默认关闭；立即侦察可手动触发。使用操作分组的演练开关，演练只记录点击计划。',
-    'llm': 'OpenAI 兼容：base_url 填到 /v1（智谱填 https://open.bigmodel.cn/api/paas/v4）；\n'
+    'llm': 'OpenAI 官方可从 var/.env 读取 OPENAI_API_KEY。\n'
+           '兼容端点选择 openai 协议，base_url 填到 /v1（智谱填 https://open.bigmodel.cn/api/paas/v4）。\n'
+           '价格未知时记录 Token，美元预算按有单价的请求核算。\n'
            'Anthropic：base_url 填 https://api.anthropic.com',
     'actuator': '执行方式在顶部全局演练或托管页调整。真实操作前请先完成标定，并授予「辅助功能」权限',
 }
 
 
 FEATURE_FIELDS = {
-    'assistant': {'default_lock_comp_id', 'economy_preference'},
+    'assistant': {'default_lock_comp_id', 'economy_preference', 'scoring_mode'},
     'scout': {'enabled', 'schedule'},
     'autoroll': {'keep_gold', 'max_rolls'},
     'hud': {'show_names', 'show_traits', 'show_odds_panel', 'font_size', 'opacity', 'show_positions'},
@@ -81,7 +90,7 @@ def schema(settings, db=None, *, full=False) -> list[dict]:
         editors = []
         for field in fields(obj):
             name = field.name
-            if name in HIDDEN or (not full and key == 'actuator' and name == 'dry_run'):
+            if name in HIDDEN or (not full and (name in ARCHIVE_FIELDS or key == 'actuator' and name == 'dry_run')):
                 continue
             value = getattr(obj, name)
             label, choices = LABELS.get(name, (name, None))
@@ -148,7 +157,8 @@ def _prepare(settings, values, db=None):
     lookup = {section['key']: {field['key']: field for field in section['fields']} for section in schema(settings, db, full=True)}
     if not isinstance(values, dict):
         raise ValueError('设置必须是分组对象')
-    before = (settings.llm.preset, settings.llm.model, settings.llm.reasoning_effort, settings.llm.reasoning_effort_augment)
+    previous = settings.llm
+    before = (previous.model, previous.reasoning_effort, previous.reasoning_effort_augment, previous.service_tier)
     for section, edits in values.items():
         if section not in lookup or not isinstance(edits, dict):
             raise ValueError(f'未知的设置分组：{section}')
@@ -179,9 +189,13 @@ def _prepare(settings, values, db=None):
         if default != settings.assistant.default_lock_comp_id:
             raise ValueError('找不到阵容（来源可能已关闭）')
     llm = staged.llm
-    if llm.preset != before[0] and llm.preset in PRESETS:
+    for name in ('manual_budget_usd', 'auto_scout_budget_usd', 'auto_strategy_budget_usd',
+                 'manual_input_rate', 'manual_output_rate'):
+        if getattr(llm, name) < 0:
+            raise ValueError(f'「{LABELS[name][0]}」须为非负数')
+    if llm.preset != previous.preset and llm.preset in PRESETS:
         apply_preset(llm, llm.preset)
-    elif (llm.model, llm.reasoning_effort, llm.reasoning_effort_augment) != before[1:]:
+    elif (llm.model, llm.reasoning_effort, llm.reasoning_effort_augment, llm.service_tier) != before:
         llm.preset = 'custom'
     return staged
 

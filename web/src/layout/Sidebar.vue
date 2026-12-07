@@ -5,9 +5,10 @@ import { Settings } from 'lucide-vue-next';
 import { navigation } from '../navigation';
 import { openSettings } from '../composables/settings';
 import { vWindowDrag } from '../composables/windowDrag';
+import { isWindows } from '../platform';
 const route = useRoute();
 const router = useRouter();
-const groups = computed(() => ['对局', '功能控制', '资料'].map(title => ({ title, items: navigation.filter(item => item.group === title) })));
+const groups = computed(() => ['对局', '功能控制', '资料'].map(title => ({ title, items: navigation.filter(item => item.group === title) })).filter(group => group.items.length));
 </script>
 <template>
   <aside class="sidebar">
@@ -29,7 +30,7 @@ const groups = computed(() => ['对局', '功能控制', '资料'].map(title => 
       </button>
       <div class="app-signature">
         金铲铲大脑
-        <span>对局辅助工作台</span>
+        <span v-if="!isWindows">对局辅助工作台</span>
       </div>
     </div>
   </aside>

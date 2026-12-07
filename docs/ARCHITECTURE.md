@@ -43,12 +43,12 @@
 | 模块 | 文件 | 职责 | 扩展点 |
 |---|---|---|---|
 | core | `models.py` | `GameState` 等数据模型，字段对齐 game-eye 输出 | 视觉新增字段时在 `from_dict` 里补 |
-| | `seasons.py` | 赛季表，以官方为准：id 为官方编号（`18_S19` = 自然之力），附 dataj setId 与规则表对应 | 官网新赛季会在同步时自动出现；要 dataj 统计/规则表时在 `SEASONS` 补对应 |
+| | `seasons.py` | DataJ 赛季与本地游戏编号映射（`18_S19` = 自然之力） | 新赛季核对 DataJ setId 和本地规则表后加入 `DATAJ_SEASONS` |
 | | `rules.py` + `data/rules/set18.json` | 赛季规则表 | 新建 `set<N>.json` 并在赛季的 `rules_set` 指过去；没有时沿用自然之力的 |
 | | `settings.py` | 分组设置，JSON 持久化 | 加字段即可，旧设置自动补默认值 |
 | data | `db.py` / `schema.sql` | SQLite，每张游戏数据表带 `season_id` 按赛季区分；只把当前赛季载入内存，`use_season()` 切换 | 改表结构要递增 `SCHEMA_VERSION` 并补迁移 |
-| | `official.py` | 金铲铲官方资料库（权威）：版本索引、英雄/羁绊/装备/海克斯/仙灵/奇遇、官方阵容攻略、官网赛季列表 | 官方新增数据文件在 `FILES` 里加 |
-| | `dataj.py` / `sync.py` | dataj.cc 接口（阵容统计）；`sync_season()` 按勾选的数据源合并，官方为准 | 新数据源：转成同样的表行即可 |
+| | `official.py` | 历史本地快照的读取和格式转换 | 当前赛季的资料由 DataJ 同步 |
+| | `dataj.py` / `sync.py` | DataJ 图鉴、解锁、阵容、站位和强化；`sync_season()` 按赛季写入 SQLite | 统计以来源和补丁分开存储 |
 | vision | `base.py` | `VisionProvider` 接口 | 新后端（比如 YOLO 识别）实现 `read()` 并在 `create_provider` 注册 |
 | | `pyeye.py` + `eye/` | 纯 Python 识别（默认） | 新增识别字段：reader 里解析，`GameState.from_dict` 里接收 |
 | | `replay.py` | 回放 jsonl 状态文件 | |

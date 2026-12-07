@@ -15,13 +15,19 @@ function roundsText() {
     <h1>{{ entry.name }}</h1>
     <template v-if="kind==='heroes'">
       <div class="inspector-chips entry-badges">
-        <UBadge :style="{color:costColor(entry.cost)}">{{ entry.cost ?? '—' }} 费</UBadge>
+        <UBadge v-if="entry.unit_kind==='summon'||entry.unit_kind==='other'">{{ entry.unit_kind==='summon' ? '召唤物' : '其他单位' }}</UBadge>
+        <UBadge v-else :style="{color:costColor(entry.cost)}">{{ entry.cost ?? '—' }} 费</UBadge>
+        <UBadge v-if="entry.shop_tier && entry.cost!==entry.shop_tier">商店第 {{ entry.shop_tier }} 档</UBadge>
         <UBadge v-for="name in entry.traits" :key="name" tone="blue">{{ name }}</UBadge>
       </div>
       <p class="entry-summary inspector-muted">射程 · {{ entry.attack_range ?? '—' }}</p>
       <section>
         <h2>{{ entry.skill_name || '技能' }}</h2>
         <p class="inspector-prose">{{ entry.skill_desc || '暂无技能描述' }}</p>
+      </section>
+      <section v-if="entry.unlocks?.length">
+        <h2>当局解锁条件</h2>
+        <p v-for="rule in entry.unlocks" :key="rule.id" class="inspector-prose">{{ rule.task_tips }} {{ rule.description }}</p>
       </section>
     </template>
     <template v-else-if="kind==='traits'">

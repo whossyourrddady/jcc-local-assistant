@@ -374,19 +374,27 @@ def test_notification_without_finished_launch_state_never_activates(cocoa):
     assert not c.observers and not c.timers[0].valid
 
 
-def test_app_start_exception_closes_startup_coordination(monkeypatch):
+@pytest.mark.parametrize('companion_shown', [False, pytest.param(
+    True, marks=pytest.mark.skipif(sys.platform != 'win32', reason='需要 Windows 伴随窗口')
+)])
+def test_app_start_exception_closes_startup_coordination(monkeypatch, companion_shown):
     from unittest.mock import Mock
     from jccbrain.webui import app
     class Signal:
         def __iadd__(self, callback): return self
     ctx, api, bus, startup = Mock(), Mock(), Mock(), Mock()
     window = SimpleNamespace(events=SimpleNamespace(shown=Signal(), loaded=Signal(), closed=Signal()))
+    shown = threading.Event()
+    if companion_shown:
+        shown.set()
+    companion = SimpleNamespace(events=SimpleNamespace(shown=shown, loaded=Signal(), closed=Signal()),
+                                destroy=Mock())
     monkeypatch.setattr(app, 'AppContext', lambda: ctx)
     monkeypatch.setattr(app, 'Api', lambda *args, **kwargs: api)
     monkeypatch.setattr(app, 'EventBus', lambda: bus)
     monkeypatch.setattr(app, 'HudController', lambda *args: None)
     monkeypatch.setattr(app, 'MainWindowStartup', lambda win: startup if win is window else None)
-    monkeypatch.setattr(app.webview, 'create_window', lambda *args, **kwargs: window)
+    monkeypatch.setattr(app.webview, 'create_window', Mock(side_effect=[window, companion]))
     def broken(**kwargs): raise RuntimeError('native start failed')
     monkeypatch.setattr(app.webview, 'start', broken)
     with pytest.raises(RuntimeError, match='native start failed'):
@@ -395,6 +403,9 @@ def test_app_start_exception_closes_startup_coordination(monkeypatch):
     api._shutdown.assert_called_once()
     bus.close.assert_called_once()
     ctx.close.assert_called_once()
+    assert companion.destroy.call_count == int(companion_shown)
+    if sys.platform == 'win32':
+        bus.detach.assert_any_call('pc-companion')
 
 
 def test_main_thread_cleanup_does_not_need_the_stopped_runloop(cocoa):

@@ -106,3 +106,8 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .mask-enter-from, .mask-leave-to {
   opacity: 0;
 }
+:root.windows-client {
+  --material-blur: none;
+  --duration-page: 0ms;
+  --duration-metric: 0ms;
+}

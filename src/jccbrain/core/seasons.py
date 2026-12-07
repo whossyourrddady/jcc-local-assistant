@@ -1,11 +1,4 @@
-"""赛季表，以金铲铲官方资料库为准。
-
-赛季 id 用官方编号 "<mode>_<season>"（如自然之力 = "18_S19"，官网 basicConfig.js 的 season_tabs）。
-同一个 mode 可能有多个赛季（英雄联盟传奇 16_S19 与「恭喜发财」Mode16_S100024），所以不能只用数字区分。
-dataj.cc 只覆盖部分赛季，dataj_set 是它的 setId（没有就为 None）。
-
-赛季列表会在同步时从官网刷新并存进数据库；这里的 SEASONS 是离线时的默认列表（2026-10 官网的 5 个赛季）。
-"""
+"""DataJ 支持的赛季与本地游戏编号。旧编号仍用于识别历史快照。"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -25,7 +18,9 @@ class Season:
         return self.name
 
 
-# 官网顺序
+MUSIC_SEASON_ID = "Mode19_S20"
+
+# 旧快照的赛季顺序
 SEASONS: tuple[Season, ...] = (
     Season("Mode11_S100030", "画之灵", "11", "S100030"),
     Season("Mode16_S100024", "英雄联盟传奇·恭喜发财", "16", "S100024"),
@@ -36,8 +31,10 @@ SEASONS: tuple[Season, ...] = (
 
 DEFAULT_SEASON_ID = "18_S19"
 
-# 已知赛季的 dataj / 规则表对应关系（官网刷新出来的新赛季没有这些信息，按 id 补上）
+# 赛季与 DataJ setId、版本规则表的对应关系
 _EXTRA = {s.id: s for s in SEASONS}
+_EXTRA[MUSIC_SEASON_ID] = Season(MUSIC_SEASON_ID, "棱彩音乐盛典", "19", "S20", dataj_set=19, rules_set=MUSIC_SEASON_ID)
+DATAJ_SEASONS = (_EXTRA[MUSIC_SEASON_ID], _EXTRA['18_S19'], _EXTRA['16_S19'])
 
 # 旧版数据库/设置用 dataj setId 区分赛季，迁移时换成官方 id；没有对应的（如 dataj 的「星神」，官网已下架）丢弃
 LEGACY_SET_IDS = {18: "18_S19", 16: "16_S19"}

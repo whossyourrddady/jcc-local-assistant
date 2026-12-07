@@ -18,8 +18,9 @@ from typing import Any
 
 import httpx
 
+from jccbrain.core import paths
 from jccbrain.core.models import GameState, Phase
-from jccbrain.core.settings import LLMSettings
+from jccbrain.core.settings import LLMSettings, OPENAI_API_BASE
 from jccbrain.engine.advisor import Advice
 
 log = logging.getLogger(__name__)
@@ -47,6 +48,31 @@ class LLMError(RuntimeError):
     pass
 
 
+class CompletionError(LLMError):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
+def _uses_openai_api(cfg: LLMSettings) -> bool:
+    return cfg.provider == 'openai' and cfg.base_url.rstrip('/') == OPENAI_API_BASE
+
+
+def api_key_for(cfg: LLMSettings) -> str:
+    if cfg.api_key:
+        return cfg.api_key
+    if _uses_openai_api(cfg):
+        env_file = paths.var_dir() / '.env'
+        if env_file.is_file():
+            for line in env_file.read_text(encoding='utf-8-sig').splitlines():
+                name, _, value = line.strip().removeprefix('export ').partition('=')
+                if name == 'OPENAI_API_KEY' and value.strip():
+                    return value.strip().strip('"\'')
+        if key := os.environ.get('OPENAI_API_KEY'):
+            return key
+    return os.environ.get('JCC_LLM_API_KEY', '')
+
+
 @dataclass(frozen=True)
 class Preset:
     key: str
@@ -56,12 +82,18 @@ class Preset:
     effort_augment: str     # 海克斯回合的思考强度
     timeout_s: float
     note: str
+    service_tier: str = ''
+    max_tokens: int | None = None
 
 
 # 2026-10-22 实测（智谱 GLM-5.3 系列，真实对局状态，中位耗时）：
 #   flashx+low 2.6s（最稳）；5.3+low 4.1s；flash+low 4.8s（不比标准版快，未采用）；
 #   flash+high 7.3s；5.3+high 9.2s；5.3+max 超过 40s（海克斯只有约 30 秒，不可用）
 PRESETS: dict[str, Preset] = {p.key: p for p in (
+    Preset('terra', 'Terra Flash', 'gpt-6.1-terra', 'none', 'none', 20,
+           'OpenAI Fast 服务档', service_tier='fast', max_tokens=512),
+    Preset('sol', 'Sol', 'gpt-6.2-sol', 'low', 'low', 25,
+           'OpenAI 标准服务档', service_tier='default', max_tokens=768),
     Preset("fast", "极速", "glm-5.3-flashx", "low", "low", 15,
            "约 2.5 秒出建议，适合快节奏 D 牌、只需要大方向时"),
     Preset("balanced", "均衡（推荐）", "glm-5.3", "low", "high", 25,
@@ -79,7 +111,8 @@ def apply_preset(cfg: LLMSettings, key: str) -> Preset:
     cfg.reasoning_effort = p.effort
     cfg.reasoning_effort_augment = p.effort_augment
     cfg.timeout_s = p.timeout_s
-    cfg.max_tokens = max(cfg.max_tokens, 3000)
+    cfg.service_tier = p.service_tier
+    cfg.max_tokens = p.max_tokens if p.max_tokens is not None else max(cfg.max_tokens, 3000)
     return p
 
 
@@ -151,10 +184,11 @@ class LLMClient:
         self._http = httpx.Client(timeout=cfg.timeout_s)
         self._last_call = 0.0
         self._last_key: str | None = None
+        self._pc_unsupported: set[str] = set()
 
     @property
     def api_key(self) -> str:
-        return self.cfg.api_key or os.environ.get("JCC_LLM_API_KEY", "")
+        return api_key_for(self.cfg)
 
     @property
     def ready(self) -> bool:
@@ -192,7 +226,7 @@ class LLMClient:
         if state.phase == Phase.AUGMENT and self.cfg.reasoning_effort_augment:
             effort = self.cfg.reasoning_effort_augment
         t0 = time.monotonic()
-        text = self._anthropic(user) if self.cfg.provider == "anthropic" else self._openai(user, effort)
+        text = self._anthropic(user) if self.cfg.provider == "anthropic" else self._openai(user, effort)[0]
         reply = parse_reply(text)
         reply.latency_s = time.monotonic() - t0
         return reply
@@ -203,28 +237,66 @@ class LLMClient:
         msg = "只回复两个字：收到"
         if self.cfg.provider == "anthropic":
             text = self._anthropic(msg)
+            meta = {}
         else:
-            text = self._openai(msg, self.cfg.reasoning_effort, system="")
-        return f"{time.monotonic() - t0:.1f}s：{text.strip()[:100]}"
+            text, meta = self._openai(msg, self.cfg.reasoning_effort, system="")
+        usage = meta.get('usage')
+        tokens = f"（输入 {usage['prompt_tokens']} / 输出 {usage['completion_tokens']} token）" if usage else ''
+        tier = f" · 服务档 {meta['service_tier']}" if meta.get('service_tier') else ''
+        return f"{time.monotonic() - t0:.1f}s：{text.strip()[:100]}{tokens}{tier}"
 
-    def _openai(self, user: str, effort: str = "", system: str = SYSTEM_PROMPT) -> str:
+    def list_models(self) -> list[str]:
+        key = self.api_key
+        if self.cfg.provider != 'openai' or not key:
+            raise LLMError('请先设置 OpenAI 兼容接口和密钥')
+        url = self.cfg.base_url.rstrip('/') + '/models'
+        try:
+            response = self._http.get(url, headers={'Authorization': f'Bearer {key}'})
+        except httpx.RequestError as exc:
+            raise LLMError(f'查询模型失败（{type(exc).__name__}）') from exc
+        if response.status_code >= 400:
+            raise LLMError(f'查询模型失败（HTTP {response.status_code}）')
+        return sorted(row['id'] for row in response.json()['data'])
+
+    def _openai(self, user: str, effort: str = "", system: str = SYSTEM_PROMPT, *, schema=None) -> tuple[str, dict]:
+        key = self.api_key
+        if not key or not self.cfg.model:
+            raise LLMError('还没配置 API 密钥或模型')
         url = self.cfg.base_url.rstrip("/") + "/chat/completions"
+        official = _uses_openai_api(self.cfg)
         body: dict[str, Any] = {
-            "model": self.cfg.model, "temperature": 0.3, "max_tokens": self.cfg.max_tokens,
+            "model": self.cfg.model,
             "messages": ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": user}],
         }
+        if official:
+            token_limit = self.cfg.max_tokens if system else min(self.cfg.max_tokens, 32 if effort == 'none' else 256)
+            body.update(max_completion_tokens=token_limit, store=False)
+            if self.cfg.service_tier:
+                body['service_tier'] = self.cfg.service_tier
+        else:
+            body.update(temperature=0.3, max_tokens=self.cfg.max_tokens)
         if effort:
             body["reasoning_effort"] = effort
-        if self.cfg.json_mode and system:
+        if schema is not None:
+            body['response_format'] = {'type': 'json_schema', 'json_schema': schema}
+        elif self.cfg.json_mode and system:
             body["response_format"] = {"type": "json_object"}
-        r = self._http.post(url, headers={"Authorization": f"Bearer {self.api_key}"}, json=body)
+        try:
+            r = self._http.post(url, headers={"Authorization": f"Bearer {key}"}, json=body)
+        except httpx.RequestError as exc:
+            raise LLMError(f'模型请求失败（{type(exc).__name__}）') from exc
         if r.status_code >= 400:
+            if official:
+                code = r.json().get('error', {}).get('code') if 'application/json' in r.headers.get('content-type', '') else None
+                if code == 'insufficient_quota':
+                    raise LLMError('OpenAI HTTP 429（insufficient_quota），这个项目当前没有可用的 API 额度')
+                raise LLMError(f'OpenAI HTTP {r.status_code}' + (f'（{code}）' if code else ''))
             raise LLMError(f"HTTP {r.status_code}：{r.text[:300]}")
-        msg = r.json()["choices"][0]["message"]
-        content = msg.get("content") or ""
+        data = r.json()
+        content = data["choices"][0]["message"].get("content") or ""
         if not content.strip():
             raise LLMError("模型只返回了思考过程没有正文，请调大「最大输出 token」或降低思考强度")
-        return content
+        return content, data if official or schema is not None else {}
 
     def _anthropic(self, user: str) -> str:
         base = self.cfg.base_url.rstrip("/") if "anthropic" in self.cfg.base_url else "https://api.anthropic.com"
@@ -237,6 +309,91 @@ class LLMClient:
         if r.status_code >= 400:
             raise LLMError(f"HTTP {r.status_code}：{r.text[:300]}")
         return "".join(b.get("text", "") for b in r.json().get("content", []) if b.get("type") == "text")
+
+    async def pc_completion(self, http, messages, max_tokens, *, schema=None, on_text=None, on_usage):
+        """Read a text or JSON completion under the caller's wall-clock timeout."""
+        direct = _uses_openai_api(self.cfg)
+        key = self.api_key
+        if self.cfg.provider != 'openai' or not key or not self.cfg.model:
+            raise CompletionError('unavailable', '请先设置 OpenAI 兼容接口、模型和密钥')
+        body: dict[str, Any] = {'model': self.cfg.model, 'messages': messages}
+        if direct:
+            body.update(max_completion_tokens=max_tokens, store=False)
+            if self.cfg.service_tier:
+                body['service_tier'] = self.cfg.service_tier
+        else:
+            body.update(max_tokens=max_tokens, temperature=.3)
+        if self.cfg.reasoning_effort:
+            body['reasoning_effort'] = self.cfg.reasoning_effort
+        if schema:
+            body['response_format'] = {'type': 'json_schema', 'json_schema': schema}
+        if on_text:
+            body.update(stream=True, stream_options={'include_usage': True})
+
+        # Compatible gateways can reject optional fields before accepting the request.
+        unsupported = self._pc_unsupported
+        if 'schema' in unsupported and schema:
+            body['response_format'] = {'type': 'json_object'}
+        if 'stream_usage' in unsupported:
+            body.pop('stream_options', None)
+        url = self.cfg.base_url.rstrip('/') + '/chat/completions'
+        headers = {'Authorization': f'Bearer {key}'}
+        while True:
+            async with http.stream('POST', url, headers=headers, json=body) as response:
+                if response.is_error:
+                    message = (await response.aread()).decode('utf-8', 'replace').lower()
+                    if not direct and response.status_code in (400, 422):
+                        if schema and 'schema' not in unsupported and any(
+                                word in message for word in ('json_schema', 'response_format')):
+                            unsupported.add('schema')
+                            body['response_format'] = {'type': 'json_object'}
+                            continue
+                        if 'stream_options' in body and 'stream_options' in message:
+                            unsupported.add('stream_usage')
+                            del body['stream_options']
+                            continue
+                    status = response.status_code
+                    code = 'quota_exceeded' if 'insufficient_quota' in message else f'http_{status}'
+                    raise CompletionError(code, f'模型请求未完成（HTTP {status}）')
+                if on_text and 'text/event-stream' in response.headers.get('content-type', ''):
+                    return await self._pc_stream(response, on_text, on_usage)
+                await response.aread()
+                data = response.json()
+                on_usage(data)
+                text = (data.get('choices') or [{}])[0].get('message', {}).get('content')
+                if not isinstance(text, str) or not text.strip():
+                    raise CompletionError('empty', '模型没有返回正文')
+                if on_text:
+                    on_text(text)
+                return text
+
+    @staticmethod
+    async def _pc_stream(response, on_text, on_usage):
+        chunks = []
+        finished = False
+        async for line in response.aiter_lines():
+            if not line.startswith('data:'):
+                continue
+            data = line[5:].strip()
+            if data == '[DONE]':
+                finished = True
+                break
+            event = json.loads(data)
+            if event.get('error'):
+                raise CompletionError('stream_error', '模型中断了回答')
+            if event.get('usage'):
+                on_usage(event)
+            for choice in event.get('choices', ()):
+                finished = finished or bool(choice.get('finish_reason'))
+                content = choice.get('delta', {}).get('content')
+                if isinstance(content, str) and content:
+                    chunks.append(content)
+                    on_text(content)
+        if not finished:
+            raise CompletionError('stream_error', '模型中断了回答')
+        if not chunks:
+            raise CompletionError('empty', '模型没有返回正文')
+        return ''.join(chunks)
 
 
 def parse_reply(text: str) -> LLMReply:

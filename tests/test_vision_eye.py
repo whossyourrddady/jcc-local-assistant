@@ -8,7 +8,7 @@ import pytest
 
 from jccbrain.vision.eye.digits import read_digits, read_number_line
 from jccbrain.vision.eye.image import cost_from_color, thumb, changed
-from jccbrain.vision.eye.reader import HP_LINE
+from jccbrain.vision.eye.player_panel import HP_LINE
 from jccbrain.vision.eye.text import Dictionary, find_words, ints
 from jccbrain.vision.eye.units import Gallery, detect_bars, star_of
 

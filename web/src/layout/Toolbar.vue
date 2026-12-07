@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { stopMode, stoppingMode, setDryRun, changingDryRun } from '../composables/modes';
+import { startMode, startingMode, stopMode, stoppingMode, setDryRun, changingDryRun } from '../composables/modes';
 import { computed } from 'vue';
-import { useRoute } from 'vue-router';
-import { Square, PanelTop, ChartNoAxesColumn } from 'lucide-vue-next';
+import { useRoute, useRouter } from 'vue-router';
+import { Play, Square, PanelTop, PanelRight, ChartNoAxesColumn } from 'lucide-vue-next';
+import { call } from '../bridge/api';
 import { useAppStore } from '../stores/app';
 import { toggleHud, hudBusy, panelBusy } from '../composables/hud';
 import { vWindowDrag } from '../composables/windowDrag';
@@ -12,15 +13,33 @@ import SeasonControl from '../components/SeasonControl.vue';
 import AIControl from '../components/AIControl.vue';
 import ToolsMenu from '../components/ToolsMenu.vue';
 import UTooltip from '../components/ui/UTooltip.vue';
+import { isWindows } from '../platform';
+import { navigation } from '../navigation';
 const store = useAppStore();
 const route = useRoute();
-const title = computed(() => String(route.meta.title ?? '实时决策'));
+const router = useRouter();
+const title = computed(() => String(route.meta.title ?? navigation[0]!.title));
+async function startPc() {
+    await router.push('/pc-assistant');
+    await startMode('assistant');
+}
+async function togglePcCompanion() {
+    try { await call('pc_companion', !store.status?.pc_companion); }
+    catch { /* call presents the error */ }
+}
 </script>
 <template>
   <header v-window-drag="'main'" class="toolbar">
     <h1 class="toolbar-title">{{ title }}</h1>
     <div class="toolbar-space" aria-hidden="true" />
     <div class="toolbar-actions">
+      <template v-if="isWindows">
+        <UButton v-if="!store.status?.mode" variant="primary" size="sm" :icon="Play" :loading="startingMode==='assistant'" :disabled="!store.connected" @click="startPc">启动助手</UButton>
+        <UButton v-else variant="destructive" size="sm" :icon="Square" :loading="stoppingMode || store.status?.stopping" @click="stopMode">停止助手</UButton>
+        <UButton v-if="store.status?.mode" class="icon-toggle" variant="plain" size="sm" :icon="PanelRight"
+                 :aria-pressed="store.status.pc_companion ?? false" @click="togglePcCompanion">右侧面板</UButton>
+      </template>
+      <template v-if="!isWindows">
       <span class="running-status" role="status">{{ store.status?.stopping ? '停止中' : store.status?.autopilot?.paused ? '托管已暂停' : store.status?.mode?.title ?? '未运行' }} · {{ store.status?.dry_run === false ? '真实操作' : '演练' }}</span>
       <USwitch :model-value="store.status?.dry_run ?? true" label="全局演练" :disabled="changingDryRun || !store.status" @update:model-value="setDryRun" />
       <UButton variant="destructive" size="sm" :icon="Square" :disabled="!store.status?.mode" :loading="stoppingMode" @click="stopMode">停止</UButton>
@@ -32,6 +51,7 @@ const title = computed(() => String(route.meta.title ?? '实时决策'));
         <UButton class="icon-toggle" variant="plain" size="sm" :icon="ChartNoAxesColumn" aria-label="概率面板" :aria-pressed="store.status?.hud.panel ?? false" :disabled="panelBusy || !store.status" @click="toggleHud(true)" />
       </UTooltip>
       <span class="toolbar-separator" />
+      </template>
       <SeasonControl />
       <AIControl />
       <ToolsMenu />

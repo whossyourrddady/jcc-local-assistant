@@ -19,10 +19,13 @@ from jccbrain.engine import economy
 from jccbrain.engine.comps import CompMatch, CompMatcher
 from jccbrain.core.buy_source import BuySource
 from jccbrain.engine.board import BoardPlan, board_for
-from jccbrain.engine.odds import HitOdds, PoolState, copies_needed, hit_odds, prob_with_gold
+from jccbrain.engine.odds import HitOdds, PoolState, copies_needed, hit_odds, known_taken, prob_with_gold
 from jccbrain.engine.tracker import CompTracker
 from jccbrain.engine.shopstats import ShopStats
 from jccbrain.engine import items, augments
+from jccbrain.engine.match_observations import MatchObservation
+from jccbrain.engine.pc_strategy import RoundPlan, RoundPreferences, plan_round
+from jccbrain.engine.placement import ScoringMode
 from jccbrain.engine.traits import traits_view
 
 
@@ -100,6 +103,10 @@ class Advice:
     traits_view: dict = field(default_factory=lambda: {'final': [], 'current': []})
 
     opponents: list[dict] = field(default_factory=list)
+    live_intel: dict = field(default_factory=dict)
+    carousel: list[dict] = field(default_factory=list)
+    round_plan: RoundPlan | None = None
+    pc_hud: dict = field(default_factory=dict)
 
     @property
     def target(self) -> CompMatch | None:
@@ -154,10 +161,8 @@ class HeuristicAdvisor:
         self._aug_norm = None
 
     def pool(self, state: GameState, extra_taken: dict[str, int] | None = None) -> PoolState:
-        taken = state.owned_copies()
         scouted = self.scout.taken() if self.scout else {}
-        for k in scouted.keys() | (extra_taken or {}).keys():
-            taken[k] += max(scouted.get(k, 0), (extra_taken or {}).get(k, 0))
+        taken = known_taken(state.owned_copies(), scouted, extra_taken or {})
         pool = PoolState.from_db(self.db, self.rules, taken)
         if self.scout and self.scout.latest():
             pool.basis = self.scout.pool_basis()
@@ -168,7 +173,9 @@ class HeuristicAdvisor:
                extra_taken: dict[str, int] | None = None, tracker: CompTracker | None = None,
                watch_ids: list[str] | None = None, shop_stats: ShopStats | None = None,
                augments_taken: list[str] | None = None, economy_preference: str | None = None,
-               selection: dict | None = None) -> Advice:
+               selection: dict | None = None, observed: MatchObservation | None = None,
+               rank_mode: ScoringMode = ScoringMode.CLIMB_MASTER,
+               round_preferences: RoundPreferences = RoundPreferences()) -> Advice:
         adv = Advice(stage=state.stage, phase=state.phase)
         adv.selection = selection or {}
         # 必须在侦察、阵容匹配、装备与概率计算之前返回，不能只改标题。
@@ -188,7 +195,7 @@ class HeuristicAdvisor:
             adv.headline = "数据库为空，请先在「数据」菜单同步数据"
             return adv
 
-        pool = self.pool(state, extra_taken)
+        pool = self.pool(state, extra_taken) if self.rules.pool_odds_available else None
         matcher = self.matcher
         if selection is not None:
             key = tuple(selection['candidate_ids'])
@@ -221,6 +228,7 @@ class HeuristicAdvisor:
         target = adv.target
         level = state.level or 1
         odds = [p / 100 for p in state.odds] if state.odds and sum(state.odds) > 0 else None
+        allow_odds = pool is not None and (not (self.rules.borrowed and '_scene' in state.raw) or odds is not None)
 
         # 阵容目标卡的概率
         if target:
@@ -232,7 +240,7 @@ class HeuristicAdvisor:
                     downgraded.add(h.name)
                 need = copies_needed(owned.get(h.name, 0), star)
                 # 读不到等级（选秀、遮挡）时不给概率，避免按 1 级算出误导数字
-                o = hit_odds(pool, h.name, level, max(need, 1), odds) if state.level else None
+                o = hit_odds(pool, h.name, level, max(need, 1), odds) if state.level and allow_odds else None
                 adv.targets.append(TargetOdds(h.name, owned.get(h.name, 0), need, star, o))
             if downgraded:
                 adv.notes.append('本轮按两星补齐，不继续囤牌：' + '、'.join(sorted(downgraded)))
@@ -257,10 +265,21 @@ class HeuristicAdvisor:
             main = [h for h in target.comp.heroes if h.is_carry] or target.comp.carries
             carry_cost = max((h.cost for h in main), default=4)
         style = target.comp.style if target else "fast8"
-        adv.econ = economy.decide(state, self.rules, style, carry_cost,
-                                  economy_preference if economy_preference is not None else self._economy_preference_getter())
-        self._roll_odds(state, adv, pool, odds)
+        econ_state = state
+        if observed is not None and observed.vital.is_estimated and observed.vital.hp_range is None:
+            econ_state = replace(state, hp=observed.vital.hp)
+        adv.econ = economy.decide(econ_state, self.rules, style, carry_cost,
+                                  economy_preference if economy_preference is not None else self._economy_preference_getter(),
+                                  observed.vital if observed is not None else None)
+        if allow_odds:
+            self._roll_odds(state, adv, pool, odds)
         self._finish_econ(state, adv, style)
+        if observed is not None:
+            adv.round_plan = plan_round(state, adv, self.db, self.rules, observed, pool if allow_odds else None, rank_mode,
+                                        round_preferences, extra_taken=extra_taken)
+            if adv.round_plan.action:
+                adv.econ = adv.round_plan.action
+            adv.notes.extend(adv.round_plan.notes)
 
         # 商店
         if state.shop_open:
@@ -483,7 +502,8 @@ class HeuristicAdvisor:
             name = self.resolve_augment(opt.name, opt.desc)
             info = augments.classify(name, self.db, opt.desc)
             rating = augments.rate(name, stats.get(name), info, profile)
-            out.append(AugmentAdvice(i, name or f"第 {i + 1} 个（没读到名字）", **rating))
+            slot = i if opt.slot is None else opt.slot
+            out.append(AugmentAdvice(slot, name or f"第 {slot + 1} 个（没读到名字）", **rating))
         return out
 
     def resolve_augment(self, name: str, desc: str = "") -> str:

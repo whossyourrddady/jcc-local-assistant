@@ -42,12 +42,14 @@ class ScoutShot:
     flags: list[str] = field(default_factory=list)
 
     @classmethod
-    def from_dict(cls, data: dict, *, slot=None, name=None, round=None, t=None, loaded=None, timing=None, flags=None):
+    def from_dict(cls, data: dict, *, slot=None, name=None, round=None, t=None, loaded=None, timing=None, flags=None,
+                  source: str | None = None) -> ScoutShot:
         state = GameState.from_dict(data)
         viewing = data.get('viewing') or {}
         return cls(viewing.get('slot') if viewing.get('slot') is not None else slot, viewing.get('name') or name, round or state.stage,
                    time() if t is None else t, state.traits, state.level, state.board, state.bench,
-                   source=data.get('source', 'active'), loaded=data.get('loaded', True) if loaded is None else loaded,
+                   source=source if source is not None else data.get('source', 'active'),
+                   loaded=data.get('loaded', True) if loaded is None else loaded,
                    timing=deepcopy(data.get('timing') or {}) if timing is None else deepcopy(timing),
                    flags=list(data.get('flags') or []) if flags is None else list(flags))
 
@@ -82,6 +84,8 @@ class ScoutBook:
     def reset(self):
         with self._lock:
             self._latest: dict[str, PlayerScout] = {}
+            self._pc_batches: dict[int, tuple[int, str]] = {}
+            self._pc_inferences: dict[str, dict] = {}
             self.history: dict[str, list[PlayerScout]] = {}
             self.players: list[Player] = []
             self._passive_rounds: set[str] = set()
@@ -127,10 +131,11 @@ class ScoutBook:
                 best = {'id': comp.id, 'name': comp.name, 'fit': fit, 'by': 'traits'}
         return best
 
-    def add(self, shot: ScoutShot) -> PlayerScout | None:
+    def add(self, shot: ScoutShot, *, manual_view: bool = False) -> PlayerScout | None:
         with self._lock:
             shot = deepcopy(shot)
-            if shot.source == 'passive' and shot.round in self._passive_rounds:
+            round_limited = shot.source == 'passive' and not manual_view
+            if round_limited and shot.round in self._passive_rounds:
                 return None
             player = self._player(shot.slot, shot.name)
             if player and player.is_self:
@@ -157,6 +162,8 @@ class ScoutBook:
             guess = self._trait_guess(shot.traits, comps)
             trusted_board = shot.loaded and 'board_not_loaded' not in shot.flags
             units = [u for u in shot.board + shot.bench if u.known] if trusted_board else []
+            if manual_view and not units:
+                return None
             if trusted_board and shot.board and units:
                 matches = CompMatcher(comps, self.db).match(GameState(board=shot.board, bench=shot.bench), top=None)
                 match = max(matches, key=lambda m: m.fit, default=None)
@@ -169,10 +176,14 @@ class ScoutBook:
                               shot.level, shot.traits, units, guess, carries, t=shot.t, source=shot.source,
                               loaded=shot.loaded, timing=deepcopy(shot.timing), flags=list(shot.flags))
             self._latest[key] = row
+            self._pc_inferences.pop(shot.name, None)
+            for seat, (_, name) in tuple(self._pc_batches.items()):
+                if name == shot.name:
+                    del self._pc_batches[seat]
             self.history.setdefault(key, []).append(deepcopy(row))
             self.history[key] = self.history[key][-3:]
             self.update(GameState(stage=self.round))
-            if shot.source == 'passive' and shot.round:
+            if round_limited and shot.round:
                 self._passive_rounds.add(shot.round)
             self._persist(shot)
             return deepcopy(row)
@@ -191,6 +202,36 @@ class ScoutBook:
     def latest(self) -> list[PlayerScout]:
         with self._lock:
             return deepcopy(list(self._latest.values()))
+
+    def add_pc_batch(self, batch, shots):
+        accepted = {}
+        with self._lock:
+            for seat, shot in shots.items():
+                if self.add(shot) is not None:
+                    self._pc_batches[seat] = batch, shot.name
+                    accepted[seat] = shot
+        return accepted
+
+    def apply_pc_inferences(self, batch, inferences):
+        applied = False
+        with self._lock:
+            for seat, inference in inferences.items():
+                current = self._pc_batches.get(seat)
+                if current and current[0] == batch:
+                    self._pc_inferences[current[1]] = inference
+                    applied = True
+        return applied
+
+    def clear_pc_inferences(self):
+        with self._lock:
+            self._pc_inferences.clear()
+
+    def _pc_inference(self, row):
+        inference = self._pc_inferences.get(row.name)
+        if inference and row.hp != 0 and row.stale_rounds <= 1:
+            return {**inference, 'contested': [self.db.heroes[id].name for id in inference.get('contested_ids', ())
+                                              if id in self.db.heroes]}
+        return None
 
     def last_seen_hp(self, slot: int) -> int | None:
         """侦察当时血量，不是update补入的当前血量，用于跳过近期且血量未变者。"""
@@ -216,7 +257,9 @@ class ScoutBook:
         return '按自己、侦察（' + ('、'.join(rounds) if rounds else '尚无棋盘数据') + ' 回合）与手动登记估算'
 
     def view(self, target_id=None) -> list[dict]:
-        rows = sorted(self.latest(), key=lambda r: (r.hp is None, -(r.hp or 0)))[:7]
-        return [{**asdict(row), 'key': f'slot:{row.slot}' if row.slot is not None else f'name:{row.name}' if row.name else 'unknown:passive',
-                 'contested': bool(row.comp_guess and row.comp_guess['id'] == target_id and row.comp_guess['fit'] >= .4)}
-                for row in rows]
+        with self._lock:
+            rows = sorted(self._latest.values(), key=lambda r: (r.hp is None, -(r.hp or 0)))[:7]
+            return [{**asdict(row), 'key': f'slot:{row.slot}' if row.slot is not None else f'name:{row.name}' if row.name else 'unknown:passive',
+                     'contested': bool(row.comp_guess and row.comp_guess['id'] == target_id and row.comp_guess['fit'] >= .4),
+                     'inference': self._pc_inference(row)}
+                    for row in rows]

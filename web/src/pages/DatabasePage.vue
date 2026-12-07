@@ -12,6 +12,7 @@ import USearchField from '../components/ui/USearchField.vue';
 import UBadge from '../components/ui/UBadge.vue';
 import UEmpty from '../components/ui/UEmpty.vue';
 import USpinner from '../components/ui/USpinner.vue';
+import { isWindows } from '../platform';
 const kind = ref<DatabaseKind>('heroes');
 const query = ref('');
 const rows = shallowRef<(DatabaseEntry & {
@@ -24,10 +25,10 @@ let ticket = 0;
 const kinds = [
     { value: 'heroes', label: '英雄' }, { value: 'traits', label: '羁绊' }, { value: 'items', label: '装备' },
     { value: 'augments', label: '海克斯' }, { value: 'mechanics', label: '赛季机制' },
-    { value: 'encounters', label: '开局奇遇' }, { value: 'guides', label: '官方攻略' }
+    ...(isWindows ? [] : [{ value: 'encounters', label: '开局奇遇' }, { value: 'guides', label: '历史攻略' }]),
 ];
 const columnsByKind: Record<DatabaseKind, TableColumn[]> = {
-    heroes: [{ key: 'name', title: '英雄', width: '22%' }, { key: 'cost', title: '费', width: '9%', align: 'right' }, { key: 'traits', title: '羁绊', width: '32%' }, { key: 'attack_range', title: '射程', width: '10%', align: 'right' }, { key: 'skill_name', title: '技能名', width: '27%' }],
+    heroes: [{ key: 'name', title: '弈子', width: '24%' }, { key: 'cost', title: '购买价', width: '12%', align: 'right' }, { key: 'traits', title: '羁绊', width: '31%' }, { key: 'attack_range', title: '射程', width: '10%', align: 'right' }, { key: 'skill_name', title: '技能名', width: '23%' }],
     traits: [{ key: 'name', title: '羁绊', width: '35%' }, { key: 'kind', title: '类型', width: '25%' }, { key: 'breakpoints', title: '档位', width: '40%', format: value => (value as number[]).join('/') || '—' }],
     items: [{ key: 'name', title: '装备', width: '30%' }, { key: 'kind', title: '类型', width: '18%' }, { key: 'recipe', title: '合成', width: '35%', format: value => (value as string[]).join(' + ') || '—' }, { key: 'trait_name', title: '关联羁绊', width: '17%' }],
     augments: [{ key: 'name', title: '海克斯', width: '75%' }, { key: 'tier_label', title: '等级', width: '25%' }],
@@ -64,7 +65,7 @@ async function load() {
         rows.value = value.map(row => {
             const index = (counts.get(row.name) ?? 0) + 1;
             counts.set(row.name, index);
-            return { ...row, key: totals.get(row.name)! > 1 ? `${row.name}#${index}` : row.name };
+            return { ...row, key: row.id ?? (totals.get(row.name)! > 1 ? `${row.name}#${index}` : row.name) };
         });
         if (!rows.value.some(row => row.key === selectedKey.value))
             selectedKey.value = rows.value[0]?.key ?? null;
@@ -105,7 +106,9 @@ onBeforeUnmount(() => {
       <UTable v-else class="browser-table database-table" :class="`kind-${kind}`" :columns="columns" :rows="tableRows" row-key="key" :selected="selectedKey" label="数据库条目" empty-title="没有匹配的条目" @update:selected="select">
         <template #cell-name="{row}">
           <span :style="kind==='heroes' ? {color:costColor(Number(row.cost))} : undefined" :title="String(row.name)">{{ row.name }}</span>
+          <small v-if="kind==='heroes' && row.unit_kind==='variant'"> · 变体</small>
         </template>
+        <template #cell-cost="{value,row}">{{ kind==='heroes' && (row.unit_kind==='summon' || row.unit_kind==='other') ? '—' : value }}</template>
         <template #cell-traits="{value}">
           <div class="inspector-chips">
             <UBadge v-for="name in (value as string[])" :key="name" tone="blue">{{ name }}</UBadge>

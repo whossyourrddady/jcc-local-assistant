@@ -1,6 +1,7 @@
 """视觉后端接口。"""
 from __future__ import annotations
 
+import sys
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
@@ -70,5 +71,8 @@ def create_provider(cfg: "VisionSettings", db=None, window_owner: str = "金铲�
             return ImageReplayProvider(cfg.replay_file, cfg.replay_interval_ms / 1000, db=db, ocr=cfg.ocr)
         from jccbrain.vision.replay import ReplayProvider
         return ReplayProvider(cfg.replay_file, cfg.replay_interval_ms / 1000)
+    if sys.platform == 'win32':
+        from jccbrain.vision.pc import PcVisionProvider
+        return PcVisionProvider(window_owner, db)
     from jccbrain.vision.pyeye import PyEyeProvider
     return PyEyeProvider(window_owner, cfg.poll_interval_ms / 1000, db=db, ocr=cfg.ocr)

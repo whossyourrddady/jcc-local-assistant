@@ -172,8 +172,9 @@ def test_database_categories_and_filter(rich_db, kind, query):
 
 def test_hero_description_not_truncated(db):
     hero = db.hero('奥恩')
-    db.heroes_by_name[hero.name] = replace(hero, skill_desc='完整技能' * 100)
+    db.heroes[hero.id] = replace(hero, skill_desc='完整技能' * 100)
     rows = serialize.db_rows(db, 'heroes', '奥恩')
+    assert rows[0]['id'] == hero.id
     assert rows[0]['skill_desc'] == '完整技能' * 100
 
 

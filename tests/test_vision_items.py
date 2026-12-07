@@ -9,8 +9,10 @@ import cv2
 import numpy as np
 import pytest
 
-from jccbrain.vision.eye.items import (FRAME_LIMIT, GOLD_LIMIT, KINDS, ItemCatalog, ItemReader,
+from jccbrain.vision.eye.image import Region
+from jccbrain.vision.eye.items import (FRAME_LIMIT, GOLD_LIMIT, KINDS, NAME_SCORE, ItemCatalog, ItemReader,
                                       badge_number, bench_slots, frame_score, gold_frame, icon_vector, unit_slots)
+from jccbrain.vision.eye.roi_diff import RegionDiff
 from jccbrain.vision.eye.units import Bar
 
 FIXTURES = Path(__file__).parent / 'fixtures'
@@ -88,7 +90,7 @@ def test_remover_keeps_name_and_count_when_badge_and_brightness_change(pixels, c
 def test_same_name_database_item_supersedes_extra_templates(pixels, tmp_path):
     case = DATA['cases'][0]
     image, patch = image_case(case, pixels)
-    row = dict(id='db-remover', name='装备拆卸器', kind='特殊装备')
+    row = dict(id='db-remover', name='装备拆卸器', kind='特殊装备', removes_equipment=True)
     catalog = ItemCatalog(DATA['season_id'], [row], tmp_path)
     catalog.loaded, catalog.matrix = [row], np.stack([icon_vector(patch)])
     reader = ItemReader(catalog)
@@ -175,6 +177,50 @@ def test_inventory_gap_does_not_hide_later_item_and_coordinates_are_window_relat
     reader.catalog.prepare.assert_not_called()
 
 
+@pytest.mark.parametrize('h,w', [(1080, 1920), (720, 1280)])
+def test_pc_inventory_finds_grey_bezels_after_a_gap_and_ignores_background(pixels, catalog, h, w):
+    art = pixels[next(row['array'] for row in DATA['icons'] if row['name'] == '女神之泪')]
+    image = np.zeros((1080, 1920, 3), np.uint8)
+    border = (103, 116, 108)
+    x, y, size = 30, 306, 44
+    image[y:y + size, x:x + size] = border
+    image[y + 3:y + size - 3, x + 3:x + size - 3] = cv2.resize(art, (size - 6, size - 6))
+    cv2.line(image, (16, 253), (107, 253), border, 2)
+    image = cv2.resize(image, (w, h), interpolation=cv2.INTER_AREA)
+    found = ItemReader(catalog).bench(image, Region(.003, .113, .057, .586))
+    assert len(found) == 1 and found[0]['name'] == '女神之泪'
+    assert found[0]['slot'] == 2
+    assert found[0]['y'] == pytest.approx((y + size / 2) / 1080, abs=.002)
+
+
+@pytest.mark.parametrize('name', ['反曲之弓', '负极斗篷'])
+def test_pc_small_offset_icon_is_recovered_and_shared_art_stays_unknown(pixels, catalog, name):
+    index = next(i for i, row in enumerate(catalog.loaded) if row['name'] == name)
+    image = np.zeros((1080, 1920, 3), np.uint8)
+    image[198:242, 30:74] = (103, 116, 108)
+    image[206:238, 35:67] = cv2.resize(pixels[catalog.loaded[index]['array']], (32, 32))
+    patch = image[198:242, 30:74]
+    assert (catalog.matrix @ icon_vector(patch, 0.)).max() < NAME_SCORE
+    region = Region(.003, .113, .057, .586)
+    assert [item['name'] for item in ItemReader(catalog).bench(image, region)] == [name]
+
+    catalog.loaded = [*catalog.loaded, dict(catalog.loaded[index], id='shared', name='共用图标')]
+    catalog.matrix = np.vstack([catalog.matrix, catalog.matrix[index]])
+    found, = ItemReader(catalog).bench(image, region)
+    assert found['name'].startswith('?i') and 'id' not in found
+
+
+def test_pc_inventory_fingerprint_detects_small_same_luminance_changes():
+    diff = RegionDiff()
+    before = np.zeros((500, 70, 3), np.uint8)
+    before[244:266, 15:37] = (0, 0, 223)
+    after = before.copy()
+    after[244:266, 15:37] = (0, 114, 0)
+    assert diff.changed('equipment', before, (20, 160), color=True)
+    assert not diff.changed('equipment', before, (20, 160), color=True)
+    assert diff.changed('equipment', after, (20, 160), color=True)
+
+
 @pytest.mark.parametrize('kind,name', [('基础', '金铲铲'), ('成型', '水银'), ('光明', '光明版无尽之刃'),
                                        ('神器', '大亨之铠'), ('纹章', '永恒之森纹章'), ('特殊', '生命值补剂')])
 def test_official_icon_classification_in_synthetic_frame(kind, name, pixels, catalog):
@@ -259,7 +305,7 @@ def test_download_is_startup_only_atomic_and_retries_bad_image(tmp_path, pixels,
 def test_offline_startup_does_not_retry_network_for_every_icon(tmp_path, monkeypatch):
     import httpx
 
-    rows = [dict(id=str(i), name=f'装备{i}', picture='https://example.invalid/item.png') for i in range(50)]
+    rows = [dict(id=str(i), name=f'装备{i}', picture=f'https://example.invalid/{i}.png') for i in range(50)]
     catalog = ItemCatalog('18_S19', rows, tmp_path)
     client = Mock()
     client.__enter__ = Mock(return_value=client)
@@ -269,6 +315,37 @@ def test_offline_startup_does_not_retry_network_for_every_icon(tmp_path, monkeyp
     catalog.prepare()
     assert 1 <= client.get.call_count <= 4
     assert not catalog.loaded and not list(catalog.directory.glob('*.tmp'))
+
+
+def test_prepare_keeps_shared_art_out_of_the_matching_catalogue(tmp_path, pixels, monkeypatch):
+    import httpx
+
+    art = [cv2.imencode('.png', pixels[row['array']])[1].tobytes() for row in DATA['icons'][:3]]
+    rows = [dict(id=str(i), name=f'装备{i}', picture=f'https://example.invalid/{url}.png')
+            for i, url in enumerate(('cached', 'cached', 'same', 'new1', 'new2', 'distinct', 'empty', 'timeout'))]
+    monkeypatch.setattr('jccbrain.vision.eye.items.load_image',
+                        lambda path: cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_COLOR))
+    catalog = ItemCatalog('18_S19', rows, tmp_path)
+    catalog.directory.mkdir()
+    catalog.file(rows[0]).write_bytes(art[0])
+    catalog.load_cached()
+    available = {row['picture']: art[index] for row, index in zip(rows[2:6], (0, 1, 1, 2))}
+    available[rows[-2]['picture']] = b''
+
+    def get(url):
+        if url == rows[-1]['picture']:
+            raise httpx.ReadTimeout('one icon timed out')
+        return Mock(content=available[url])
+
+    client = Mock()
+    client.__enter__ = Mock(return_value=client)
+    client.__exit__ = Mock(return_value=False)
+    client.get.side_effect = get
+    monkeypatch.setattr('httpx.Client', Mock(return_value=client))
+    catalog.prepare()
+    assert {r['id'] for r in catalog.loaded} == {'0', '5'}
+    assert {file.name for file in catalog.directory.iterdir()} == {'0.png', '5.png'}
+    assert client.get.call_count == 6
 
 
 def test_only_live_provider_downloads_icons_offline_replay_does_not(tmp_path, monkeypatch):

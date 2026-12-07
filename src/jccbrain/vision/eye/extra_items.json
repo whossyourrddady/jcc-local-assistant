@@ -4,6 +4,7 @@
     {
       "name": "装备拆卸器",
       "kind": "通用道具",
+      "removes_equipment": true,
       "templates": [
         {"frame": "0000.jpg", "slot": 0, "rect": [20, 129, 80, 190]},
         {"frame": "0018.jpg", "slot": 0, "rect": [20, 129, 80, 190]}

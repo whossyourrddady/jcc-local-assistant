@@ -3,7 +3,7 @@ export function tierTone(tier: string | null | undefined): BadgeTone {
     return ({ S: 'red', A: 'orange', B: 'yellow', C: 'green', D: 'blue' } as const)[tier as 'S' | 'A' | 'B' | 'C' | 'D'] ?? 'gray';
 }
 export function costColor(cost: number | null | undefined): string {
-    return cost && cost >= 1 && cost <= 5 ? `var(--cost-${cost})` : 'var(--secondary)';
+    return cost === 7 ? 'var(--cost-5)' : cost && cost >= 1 && cost <= 5 ? `var(--cost-${cost})` : 'var(--secondary)';
 }
 export function targetsByCost<T extends { cost?: unknown }>(rows: readonly T[]): T[] {
     const rank = (cost: unknown) => typeof cost === 'number' && Number.isInteger(cost) && cost >= 1 && cost <= 5 ? cost : 0;

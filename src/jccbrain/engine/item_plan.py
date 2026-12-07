@@ -8,7 +8,10 @@ from typing import Iterable
 
 from jccbrain.core.models import GameState, Unit
 from jccbrain.data.db import GameDB
+from jccbrain.data.equipment import item_role as _item_role
 from jccbrain.data.models import Comp, Hero, Item
+from jccbrain.data.intel import dataj_matches_patch
+from jccbrain.engine.items import equipment_catalog_matches, equipment_item, equipment_removers, has_current_own_equipment
 
 BASIC = {'基础', '基础装备', '散件', 'basic', 'component'}
 
@@ -22,35 +25,29 @@ class Demand:
     priority: int
 
 
-def _item_role(item: Item | None) -> str | None:
-    if not item or not item.description:
-        return None
-    # 只读成装面板的基础属性；不把正文里对敌人的效果误当佩戴者属性。
-    stats = item.description.split('\n', 1)[0]
-    ad, ap = '物理加成' in stats, '法术加成' in stats
-    if ad != ap:
-        return 'AD' if ad else 'AP'
-    if not ad and not ap and re.search('生命|护甲|魔抗|魔法抗性', stats) and not re.search('攻速|攻击速度|暴击', stats):
-        return '坦克'
-    return None
-
-
-def _preferences(comps: Iterable[Comp]) -> dict[str, dict[str, str]]:
+def _preferences(comps: Iterable[Comp], db: GameDB, by_name: dict[str, Item]) -> dict[str, dict[str, str]]:
     result: dict[str, dict[str, str]] = defaultdict(dict)
     for comp in comps:
+        if (comp.source == 'dataj' and db.game_version and comp.game_version
+                and not dataj_matches_patch(db.game_version, comp.game_version)):
+            continue
         for hero in comp.heroes:
-            for name in hero.items:
-                result[hero.name].setdefault(name, f'真实阵容「{comp.name}」为{hero.name}推荐{name}')
+            entity = db.heroes.get(hero.hero_id) or db.hero(hero.name)
+            if entity:
+                for name in hero.items:
+                    if item := by_name.get(name):
+                        result[entity.pool_id].setdefault(item.id, f'真实阵容「{comp.name}」为{entity.name}推荐{item.name}')
         if comp.guide:
             for heroes in comp.guide.boards.values():
                 for hero in heroes:
-                    if hero.unit_type == 'hero':
+                    if hero.unit_type == 'hero' and (entity := db.hero(hero.name)):
                         for name in hero.items:
-                            result[hero.name].setdefault(name, f'真实攻略「{comp.guide.name}」为{hero.name}推荐{name}')
+                            if item := by_name.get(name):
+                                result[entity.pool_id].setdefault(item.id, f'真实攻略「{comp.guide.name}」为{entity.name}推荐{item.name}')
     return result
 
 
-def _profile(hero: Hero | None, db: GameDB, preferences: dict, by_name: dict) -> tuple[str | None, str, bool]:
+def _profile(hero: Hero | None, db: GameDB, preferences: dict) -> tuple[str | None, str, bool]:
     if hero is None:
         return None, '缺少英雄资料', False
     variants = {h.role_tag.upper() for h in db.variants(hero.name) if h.role_tag and h.role_tag.upper() in ('AD', 'AP')}
@@ -59,7 +56,7 @@ def _profile(hero: Hero | None, db: GameDB, preferences: dict, by_name: dict) ->
     tag = (hero.role_tag or '').upper()
     if tag in ('AD', 'AP', 'TANK', '坦克'):
         return ('坦克' if tag in ('TANK', '坦克') else tag), f'英雄资料角色为{hero.role_tag}', False
-    types = Counter(_item_role(by_name.get(name)) for name in preferences.get(hero.name, {}))
+    types = Counter(_item_role(db.items.get(item_id)) for item_id in preferences.get(hero.pool_id, {}))
     ranked = sorted(((types[r], r) for r in ('AD', 'AP', '坦克')), reverse=True)
     if ranked[0][0] >= 2 and ranked[0][0] > ranked[1][0]:
         role = ranked[0][1]
@@ -99,14 +96,17 @@ def _demands(comp: Comp, by_name: dict) -> list[Demand]:
 
 
 def plan(comp: Comp, state: GameState, db: GameDB, evidence_comps: Iterable[Comp] | None = None) -> list[dict]:
+    if not equipment_catalog_matches(state, db):
+        return []
     by_name = {item.name: item for item in db.items.values()}
     demands = _demands(comp, by_name)
-    preferences = _preferences([comp, *(evidence_comps if evidence_comps is not None else db.comps_catalog())])
+    preferences = _preferences([comp, *(evidence_comps if evidence_comps is not None else db.comps_catalog())], db, by_name)
     names = {u.name for u in state.board if u.known} | {d.hero for d in demands}
-    profiles = {name: _profile(db.hero(name), db, preferences, by_name) for name in names}
+    profiles = {name: _profile(db.hero(name), db, preferences) for name in names}
     duplicate_names = Counter(u.name for u in state.board)
+    observed = has_current_own_equipment(state)
     units = {f'board:{index}': unit for index, unit in enumerate(state.board)
-             if unit.known and db.hero(unit.name) and not state.units_stale}
+             if unit.known and db.hero(unit.name) and observed}
     free_slots = {key: max(3 - len(unit.items), 0) for key, unit in units.items()}
 
     def describe(key: str, unit: Unit) -> dict:
@@ -116,14 +116,15 @@ def plan(comp: Comp, state: GameState, db: GameDB, evidence_comps: Iterable[Comp
         return {'key': key, 'index': index, 'name': unit.name, 'star': unit.star, 'label': label}
 
     def choose(demand: Demand) -> tuple[dict | None, str]:
-        required = _item_role(by_name.get(demand.item)) or profiles.get(demand.hero, (None, '', False))[0]
+        item = by_name.get(demand.item)
+        required = _item_role(item) or profiles.get(demand.hero, (None, '', False))[0]
         candidates = []
         for key, unit in units.items():
             if not free_slots[key]:
                 continue
             role, why, ambiguous = profiles[unit.name]
             final = unit.name == demand.hero
-            exact = preferences.get(unit.name, {}).get(demand.item)
+            exact = preferences.get(db.hero(unit.name).pool_id, {}).get(item.id) if item else None
             if not final and (ambiguous or (required and role and required != role)):
                 continue
             fits = bool(required and role == required)
@@ -146,24 +147,25 @@ def plan(comp: Comp, state: GameState, db: GameDB, evidence_comps: Iterable[Comp
     components: dict[str, list[dict]] = defaultdict(list)
     completed: dict[str, list[dict]] = defaultdict(list)
     for index, entry in enumerate(state.item_bench):
-        name = entry.get('name')
-        item = by_name.get(name)
-        if not item or not name or name.startswith('?'):
+        item = equipment_item(entry, db, by_name)
+        if not item:
             continue
+        name = item.name
         asset = {'source': 'item_bench', 'index': index, 'name': name}
         if (entry.get('kind') or item.kind) in BASIC and not item.recipe:
-            components[name].append(asset)
+            components[item.id].append(asset)
         elif item.recipe or (item.kind and item.kind not in ('-1', *BASIC)):
-            completed[name].append(asset)
+            completed[item.id].append(asset)
 
     worn = []
-    if not state.units_stale:
+    if observed:
         for zone, group in [('board', state.board), ('bench', state.bench)]:
             for index, unit in enumerate(group):
-                for item_index, item in enumerate(unit.items):
-                    if item.get('name') in by_name:
+                for item_index, entry in enumerate(unit.items):
+                    item = equipment_item(entry, db, by_name)
+                    if item:
                         worn.append({'unit': unit, 'key': f'{zone}:{index}', 'zone': zone,
-                                     'index': index, 'item_index': item_index, 'name': item['name']})
+                                     'index': index, 'item_index': item_index, 'name': item.name})
     claimed: dict[str, dict] = {}
     used_worn = set()
     # 先满足各最终英雄本人已有的装备，避免把副C已穿的同件错误划给主C。
@@ -181,10 +183,10 @@ def plan(comp: Comp, state: GameState, db: GameDB, evidence_comps: Iterable[Comp
     parts_by_demand = {}
     for demand in demands:
         item = by_name.get(demand.item)
-        parts = [db.item_name(i) for i in item.recipe] if item else []
-        parts_by_demand[demand.key] = parts if len(parts) == 2 and all(by_name.get(p) for p in parts) else []
-        if demand.key not in claimed and completed[demand.item]:
-            reserved[demand.key] = ('佩戴', [completed[demand.item].pop(0)], [])
+        parts = list(item.recipe) if item else []
+        parts_by_demand[demand.key] = parts if len(parts) == 2 and all(p in db.items for p in parts) else []
+        if item and demand.key not in claimed and completed[item.id]:
+            reserved[demand.key] = ('佩戴', [completed[item.id].pop(0)], [])
     # 完整合成优先，备料不得抢走能合成另一件的材料。
     for demand in demands:
         if demand.key in claimed or demand.key in reserved:
@@ -210,9 +212,12 @@ def plan(comp: Comp, state: GameState, db: GameDB, evidence_comps: Iterable[Comp
     if comp.guide:
         final_members |= {h.name for h in comp.guide.heroes}
     result = []
+    remover = equipment_removers(state, db)
     for demand in demands:
-        parts = parts_by_demand[demand.key]
-        base = {'key': demand.key, 'item': demand.item, 'components': parts, 'final_to': demand.hero,
+        parts = [db.item_name(part) for part in parts_by_demand[demand.key]]
+        item = by_name.get(demand.item)
+        base = {'key': demand.key, 'item': demand.item, 'item_id': item.id if item else None,
+                'components': parts, 'final_to': demand.hero,
                 'give_to': '', 'current_unit': None, 'ready': False, 'assets': [], 'missing': [], 'existing_item': None}
         existing = claimed.get(demand.key)
         if existing:
@@ -223,7 +228,8 @@ def plan(comp: Comp, state: GameState, db: GameDB, evidence_comps: Iterable[Comp
             holder = current['label'] if current else f'备战席{unit.name}' if unit.known else '未识别单位'
             reason = f'{holder}已穿{demand.item}，不是装备栏空闲装备；最终给{demand.hero}，暂不重复合成'
             if current and unit.name != demand.hero:
-                reason += f'；{demand.hero}到位且有空格后，可用拆卸器转交'
+                if remover:
+                    reason += f'；确认有拆卸器，{demand.hero}到位且有空格后可转交'
                 if unit.name not in final_members:
                     reason += '；该单位确需下场时才可出售回收'
             result.append({**base, 'action': '暂留', 'current_unit': current,
@@ -236,15 +242,19 @@ def plan(comp: Comp, state: GameState, db: GameDB, evidence_comps: Iterable[Comp
             continue
         action, assets, missing = allocation
         if action == '备料':
-            reason = f'装备栏保留{"、".join(a["name"] for a in assets)}，还差 {"、".join(missing)} 可合成{demand.item}，最终给{demand.hero}'
-            result.append({**base, 'action': action, 'assets': assets, 'missing': missing, 'reason': reason})
+            names = [db.item_name(id) for id in missing]
+            reason = f'装备栏保留{"、".join(a["name"] for a in assets)}，还差 {"、".join(names)} 可合成{demand.item}，最终给{demand.hero}'
+            result.append({**base, 'action': action, 'assets': assets, 'missing': names,
+                           'missing_ids': missing, 'reason': reason})
             continue
         current, why = choose(demand)
         if current:
             reason = f'{action} {demand.item}' + (f'（{"+".join(parts)}）' if action == '合成' else '（来自装备栏）')
             reason += f'给{current["label"]}；{why}'
             if current['name'] != demand.hero:
-                reason += f'；先过渡，{demand.role} {demand.hero} 到位且有空格后拆卸转交'
+                reason += f'；先过渡，目标是{demand.role} {demand.hero}'
+                if remover:
+                    reason += '；确认有拆卸器，目标到位且有空格后可转交'
                 if current['name'] not in final_members:
                     reason += '；该单位确需下场时才可出售回收'
         else:
@@ -259,8 +269,8 @@ def plan(comp: Comp, state: GameState, db: GameDB, evidence_comps: Iterable[Comp
         result.append({'key': f'{comp.id}:hold', 'item': '', 'components': [], 'final_to': '', 'give_to': '',
                        'current_unit': None, 'action': '暂留', 'ready': False, 'assets': [], 'missing': [],
                        'existing_item': None, 'reason': reason})
-    available_components = sum(1 for entry in state.item_bench if entry.get('name') in by_name
-                               and (entry.get('kind') or by_name[entry['name']].kind) in BASIC)
+    available_components = sum(1 for entry in state.item_bench if (item := equipment_item(entry, db, by_name))
+                               and (entry.get('kind') or item.kind) in BASIC)
     if ((state.stage_tuple or (0, 0))[0] == 2 and available_components >= 2
             and ((state.hp is not None and state.hp < 70) or (state.streak or {}).get('kind') == 'loss'
                  and ((state.streak or {}).get('n') or 0) >= 2)):

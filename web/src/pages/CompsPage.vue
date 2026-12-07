@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import { LayoutGrid, Lock, RefreshCw } from 'lucide-vue-next';
 import { call } from '../bridge/api';
 import { bus } from '../bridge/events';
@@ -11,15 +11,14 @@ import type { CompDetail, CompRow, CompsResult, TableColumn } from '../types';
 import SplitView from '../components/SplitView.vue';
 import CompInspector from '../components/CompInspector.vue';
 import UTable from '../components/ui/UTable.vue';
-import USegmented from '../components/ui/USegmented.vue';
 import USearchField from '../components/ui/USearchField.vue';
 import UBadge from '../components/ui/UBadge.vue';
 import UButton from '../components/ui/UButton.vue';
 import UEmpty from '../components/ui/UEmpty.vue';
 import USpinner from '../components/ui/USpinner.vue';
+import { isWindows } from '../platform';
 const store = useAppStore();
 const { watching, watchIds, isWatched, toggleWatch } = useWatchComps();
-const source = ref('all');
 const query = ref('');
 const result = shallowRef<CompsResult>();
 const selectedId = ref<string | null>(null);
@@ -31,7 +30,6 @@ const locking = ref(false);
 const version = ref(0);
 let listTicket = 0;
 let detailTicket = 0;
-const sources = [{ value: 'all', label: '全部' }, { value: 'official', label: '官网推荐' }, { value: 'ingame', label: '微社区' }, { value: 'dataj', label: 'dataj 胜率' }];
 const columns: TableColumn[] = [
     { key: 'tier', title: '评级', width: '7%' }, { key: 'name', title: '阵容', width: '31%' },
     { key: 'style_label', title: '打法', width: '9%' },
@@ -56,7 +54,7 @@ async function load() {
     const ticket = ++listTicket;
     loading.value = true;
     try {
-        const value = await call<CompsResult>('comps', source.value);
+        const value = await call<CompsResult>('comps', 'dataj');
         if (ticket !== listTicket)
             return;
         result.value = value;
@@ -69,7 +67,7 @@ async function load() {
             loading.value = false;
     }
 }
-watch(source, load, { immediate: true });
+onMounted(load);
 watch([selectedId, version], async ([id]) => {
     const ticket = ++detailTicket;
     detail.value = null;
@@ -120,16 +118,15 @@ onBeforeUnmount(() => {
   <div class="browser-page comps-page">
     <p v-if="store.status?.comp_source_notice" role="status" class="source-notice">{{ store.status.comp_source_notice }}</p>
     <div class="browser-toolbar">
-      <USegmented v-model="source" :options="sources" label="阵容来源" />
       <USearchField v-model="query" placeholder="搜索阵容或核心英雄…" />
       <div class="browser-meta">
-        <span>库内共 {{ result?.info.catalog_count ?? 0 }} 条 · 官网 {{ result?.info.official_count ?? 0 }} / 微社区 {{ result?.info.ingame_count ?? 0 }} / dataj {{ result?.info.dataj_count ?? 0 }}（官网与微社区重叠 {{ result?.info.dual_channel_count ?? 0 }} 条）</span>
+        <span>{{ result?.rows.length ?? 0 }} 套阵容 · DataJ</span>
         <span>版本 {{ result?.info.game_version || '—' }} · 同步于 {{ result?.info.synced_at || '—' }}</span>
-        <div v-if="store.status?.lock" class="target-lock">
+        <div v-if="!isWindows && store.status?.lock" class="target-lock">
           <UBadge tone="blue">🔒 {{ store.status.lock.source==='game' ? '本局锁定' : '默认锁定' }}：{{ store.status.lock.name }}</UBadge>
           <UButton v-if="store.status.lock.source==='game'" variant="plain" size="sm" :loading="locking" @click="setLock(null)">解除本局锁定</UButton>
         </div>
-        <span v-if="watchIds.length">已保留 {{ watchIds.length }} 个关注{{ store.status?.lock ? ' · 锁定优先，关注暂停；解除后恢复与预选配置的交集比较' : ' · 按与预选配置的交集比较' }}</span>
+        <span v-if="!isWindows && watchIds.length">已保留 {{ watchIds.length }} 个关注{{ store.status?.lock ? ' · 锁定优先，关注暂停；解除后恢复与预选配置的交集比较' : ' · 按与预选配置的交集比较' }}</span>
       </div>
     </div>
     <p v-if="result?.info.source_notice && !store.status?.comp_source_notice" role="status" class="source-notice">{{ result.info.source_notice }}</p>
@@ -149,7 +146,7 @@ onBeforeUnmount(() => {
         </template>
         <template #cell-name="{row}">
           <span class="comp-list-name" :title="String(row.name)">
-            <Lock v-if="store.status?.lock?.id===row.id" :size="12" />
+            <Lock v-if="!isWindows && store.status?.lock?.id===row.id" :size="12" />
             <span>{{ row.name }}</span>
           </span>
           <span class="source-label">{{ row.source_label }}</span>

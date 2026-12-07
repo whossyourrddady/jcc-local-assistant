@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { Sparkles, Plug, Settings } from 'lucide-vue-next';
 import { useAppStore } from '../stores/app';
 import { call } from '../bridge/api';
@@ -9,8 +9,10 @@ import { presets, presetBusy, loadPresets, switchPreset } from '../composables/a
 import UPopover from './ui/UPopover.vue';
 import UButton from './ui/UButton.vue';
 import USwitch from './ui/USwitch.vue';
+import { isWindows } from '../platform';
 const app = useAppStore();
 const open = ref(false), changing = ref(false), testing = ref(false);
+const visiblePresets = computed(() => isWindows ? presets.value.filter(preset => ['terra', 'sol'].includes(preset.key)) : presets.value);
 watch(open, async (value) => {
     if (value)
         try {
@@ -49,19 +51,21 @@ function settings() {
 <template>
   <UPopover v-model="open" :width="360" label="AI 设置">
     <template #trigger="{toggle}">
-      <UButton class="ai-button" :class="{'ai-enabled':app.status?.llm.enabled}" variant="plain" size="sm" :icon="Sparkles" :aria-pressed="app.status?.llm.enabled ?? false" @click="toggle">AI</UButton>
+      <UButton class="ai-button" :class="{'ai-enabled':app.status?.llm.enabled}" variant="plain" size="sm" :icon="Sparkles" :aria-pressed="open" @click="toggle">AI</UButton>
     </template>
     <div class="ai-control">
       <label class="popover-switch">
-        <span>启用大模型</span>
-        <USwitch :model-value="app.status?.llm.enabled ?? false" :disabled="changing" label="启用大模型" @update:model-value="enable" />
+        <span>{{ isWindows ? '自动 AI 分析' : '启用大模型' }}</span>
+        <USwitch :model-value="app.status?.llm.enabled ?? false" :disabled="changing"
+                 :label="isWindows ? '自动 AI 分析' : '启用大模型'" @update:model-value="enable" />
       </label>
       <div class="preset-list">
-        <button v-for="preset in presets" :key="preset.key" class="preset-option" :class="{active:app.status?.llm.preset===preset.key}" :disabled="presetBusy" :aria-pressed="app.status?.llm.preset===preset.key" @click="switchPreset(preset.key)">
+        <button v-for="preset in visiblePresets" :key="preset.key" class="preset-option" :class="{active:app.status?.llm.preset===preset.key}" :disabled="presetBusy" :aria-pressed="app.status?.llm.preset===preset.key" @click="switchPreset(preset.key)">
           <span class="preset-radio" />
           <div>
             <strong>{{ preset.title }}</strong>
-            <p>{{ preset.model }} · 平时 {{ preset.effort || '默认' }} · 海克斯 {{ preset.effort_augment || '默认' }}</p>
+            <p v-if="isWindows">{{ preset.model }}</p>
+            <p v-else>{{ preset.model }} · 平时 {{ preset.effort || '默认' }} · 海克斯 {{ preset.effort_augment || '默认' }}</p>
             <small>{{ preset.note }}</small>
           </div>
         </button>

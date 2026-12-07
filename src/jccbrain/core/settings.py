@@ -16,6 +16,7 @@ from typing import Any
 from jccbrain.core import paths
 
 log = logging.getLogger(__name__)
+OPENAI_API_BASE = 'https://api.openai.com/v1'
 
 
 @dataclass
@@ -44,13 +45,12 @@ class VisionSettings:
 @dataclass
 class DataSettings:
     season_id: str = "18_S19"             # 当前赛季（官方 id，18_S19 = 自然之力），见 core/seasons.py；在菜单「数据 → 赛季」切换
-    # 三个阵容来源可多选；官网或微社区任一开启，均同步完整官方快照，基础数据以官方为准。
-    # dataj 补阵容统计、搜索别名和仙灵出现回合；只选 dataj 时基础数据也从 dataj 拿。
-    source_official: bool = True
-    source_ingame: bool = True
+    # 旧设置的来源字段供旧存档读取。当前在线资料和阵容均来自 DataJ。
+    source_official: bool = False
+    source_ingame: bool = False
     source_dataj: bool = True
     official_version: str = ""            # 官方资料库版本（如 18.18.5），留空 = 最新
-    auto_sync: bool = True                # 打开界面时在后台检查：没同步过或官方有新版本的赛季自动同步
+    auto_sync: bool = True                # 打开界面时检查 DataJ 的版本与更新时效
     base_url: str = "https://www.dataj.cc/api/web"
     game_version: str = ""                # dataj 统计版本，留空 = 自动取最新版本
     fetch_comp_details: bool = True       # 同步时逐个拉取阵容详情（站位/海克斯），较慢
@@ -60,11 +60,17 @@ class DataSettings:
 @dataclass
 class LLMSettings:
     enabled: bool = False
-    preset: str = "balanced"              # fast / balanced / deep / custom，见 engine/llm.py 的 PRESETS
+    preset: str = "balanced"              # 见 engine/llm.py 的 PRESETS
     provider: str = "openai"              # openai（兼容 OpenAI 协议的都可以）| anthropic
-    base_url: str = "https://api.openai.com/v1"
-    api_key: str = ""                     # 也可用环境变量 JCC_LLM_API_KEY
+    base_url: str = OPENAI_API_BASE
+    api_key: str = ""                     # OpenAI 官方也读取 var/.env 中的 OPENAI_API_KEY
     model: str = ""
+    service_tier: str = ""               # OpenAI 官方服务档，空表示使用项目默认值
+    manual_budget_usd: float = 0.25      # Windows 手动咨询的每日费用上限
+    auto_scout_budget_usd: float = 0.0   # 侦察预案和整桌路线共用的每日预算
+    auto_strategy_budget_usd: float = 0.0  # 拐点仲裁的独立每日预算
+    manual_input_rate: float = 0.0       # 自定义服务的每百万输入 token 单价
+    manual_output_rate: float = 0.0      # 自定义服务的每百万输出 token 单价
     timeout_s: float = 40.0
     min_interval_s: float = 6.0           # 同一回合内不重复请求
     max_tokens: int = 3000                # 含思考 token：思考模型（如 GLM-5.3）太小会只剩思考没有正文
@@ -107,6 +113,7 @@ class HudSettings:
 class AssistantSettings:
     default_lock_comp_id: str = ""
     economy_preference: str = "adaptive"  # adaptive / health / economy
+    scoring_mode: str = 'climb_master'
     comp_presets: dict = field(default_factory=dict)  # 按赛季保存，缺省动态全部；由comp_presets严格校验。
 
 
@@ -197,6 +204,7 @@ def _upgrade_legacy(s: Settings, raw: dict[str, Any]) -> None:
     # 新枚举的旧文件缺省由 dataclass 补齐；损坏值回落明确默认，避免状态误报。
     for obj, key, allowed, default in [
         (s.assistant, "economy_preference", ("adaptive", "health", "economy"), "adaptive"),
+        (s.assistant, 'scoring_mode', ('climb_master', 'linear_avp', 'tournament_top1'), 'climb_master'),
         (s.scout, "schedule", ("key_rounds", "every_round"), "key_rounds"),
         (s.autopilot, "augment_selection", ("manual", "auto"), "manual"),
     ]:

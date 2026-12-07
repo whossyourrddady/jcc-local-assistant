@@ -6,6 +6,7 @@ from dataclasses import replace
 import pytest
 
 from jccbrain.core.models import GameState, Phase, Unit
+from jccbrain.data.equipment import build_equipment_profiles
 from jccbrain.data.models import CompHero, Item, SkillValue
 from jccbrain.engine import items
 from jccbrain.engine.advisor import HeuristicAdvisor
@@ -129,7 +130,9 @@ def test_worn_completed_item_is_not_free_inventory_or_duplicate_craft(equipment_
     row = arrange(equipment_db, state=st)[0]
     assert row['action'] == '暂留' and not row['ready'] and not row['assets']
     assert row['current_unit']['name'] == '厄斐琉斯' and '不是装备栏空闲' in row['reason']
-    assert '拆卸器转交' in row['reason']
+    assert '确认有拆卸器' not in row['reason']
+    st.item_bench.append({'name': '装备拆卸器', 'kind': '通用道具', 'removes_equipment': True, 'count': 1})
+    assert '确认有拆卸器' in arrange(equipment_db, state=st)[0]['reason']
 
 
 def test_worn_item_on_bench_does_not_become_current_board_recipient(equipment_db):
@@ -138,6 +141,42 @@ def test_worn_item_on_bench_does_not_become_current_board_recipient(equipment_db
     assert row['action'] == '暂留' and row['current_unit'] is None
     assert '备战席绯红树怪' in row['reason'] and not row['assets']
     assert row['existing_item']['holder'] == '备战席绯红树怪'
+
+
+def test_current_pc_gear_is_evidence_even_with_an_unrelated_unknown_piece(equipment_db):
+    board = [Unit('厄斐琉斯', star=2, items=gear('无尽之刃')), Unit('?3')]
+    data = {'_scene': 'planning', 'board': []}
+    state = GameState(phase=Phase.PLANNING, board=board, units_stale=True, raw=data)
+    assert arrange(equipment_db, state=state)[0]['existing_item']['holder'] == '二星厄斐琉斯'
+    outside = replace(state, phase=Phase.SPECTATE, viewing={'slot': 2})
+    assert arrange(equipment_db, state=outside)[0]['existing_item'] is None
+
+
+def test_new_catalog_names_and_recipe_use_ids_and_old_replay_does_not_mix(equipment_db):
+    db = equipment_db
+    db.game_version = '20.20.2'
+    db.stats_version = '20.2'
+    original = db.hero('绯红树怪')
+    hero = replace(original, name='新版本主力', traits=('新羁绊',))
+    db.heroes[hero.id] = db.heroes_by_name[hero.name] = hero
+    db.items['1001'] = replace(db.items['1001'], name='新材料甲')
+    db.items['tear'] = replace(db.items['tear'], name='新材料乙')
+    db.items['2010'] = replace(db.items['2010'], name='新合成装', recipe=('1001', 'tear'),
+                               description='+35物理加成\n命中目标施加重伤')
+    comp = replace(target(db, (hero.name, ('新合成装',))), game_version='20.2', traits=['新羁绊'])
+    past = replace(comp, id='old', game_version='20.1')
+    profiles = build_equipment_profiles(db.items, db.heroes, db.heroes_by_name, [comp, past], db.season_id, db.game_version)
+    profile = profiles['2010']
+    assert profile.recipe_ids == ('1001', 'tear') and profile.tags == ('重伤',)
+    assert profile.hero_ids == (hero.pool_id,) and profile.comp_ids == (comp.id,) and profile.versatility == '未知'
+    state = GameState(phase=Phase.PLANNING, board=[Unit(hero.name)],
+                      item_bench=[{'id': '1001', 'name': '旧的材料名'}, {'id': 'tear', 'name': '?i2'}],
+                      raw={'_replay': True, '_equipment_catalog': {'season': db.season_id, 'patch': db.game_version}})
+    result = arrange(db, comp, state)[0]
+    assert result['action'] == '合成' and result['components'] == ['新材料甲', '新材料乙']
+    assert result['give_to'] == hero.name and result['item'] == '新合成装'
+    old_record = replace(state, raw={'_replay': True, '_equipment_catalog': {'season': db.season_id, 'patch': '20.20.1'}})
+    assert not items.held(old_record, db).components and not arrange(db, comp, old_record)
 
 
 def test_same_named_units_consume_their_own_slots(equipment_db):
@@ -172,7 +211,7 @@ def test_two_star_transition_not_limited_to_current_guide(equipment_db):
     st = GameState(board=[Unit('奥恩', star=3), Unit('厄斐琉斯', star=2)], item_bench=gear('无尽之刃'))
     row = arrange(equipment_db, comp, st)[0]
     assert row['give_to'] == '厄斐琉斯' and row['final_to'] == '绯红树怪'
-    assert '二星厄斐琉斯' in row['reason'] and '拆卸转交' in row['reason']
+    assert '二星厄斐琉斯' in row['reason'] and '先过渡' in row['reason']
 
 
 def test_actual_final_hero_has_priority_over_stronger_transition(equipment_db):

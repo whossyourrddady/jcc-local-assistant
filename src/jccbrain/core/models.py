@@ -46,6 +46,7 @@ class ShopSlot:
     unsure: bool = False
     item: bool = False         # 道具卡（铜汤匙、边境村庄…），不是英雄
     upgrade: int | None = None  # 商店显示的可升星标记，不等于当前英雄星级
+    confidence: float | None = None
 
 
 @dataclass
@@ -89,6 +90,13 @@ class AugmentOption:
     name: str
     desc: str = ""
     refresh: bool | None = None
+    slot: int | None = None
+
+
+@dataclass(frozen=True)
+class CarouselTarget:
+    hero_id: str
+    item_id: str
 
 
 @dataclass
@@ -129,6 +137,7 @@ class GameState:
     viewing: dict[str, Any] | None = None
 
     augments_taken: list[str] = field(default_factory=list)  # 视觉提供的本局已选海克斯，按选择顺序
+    carousel_targets: tuple[CarouselTarget, ...] = ()
 
     opponent: dict[str, Any] | None = None  # 可选的敌方半场；不能并入自己的board。
 
@@ -140,7 +149,8 @@ class GameState:
         for s in (shop.get("slots") or [None] * 5):
             slots.append(None if not s or not s.get("name") else ShopSlot(
                 name=s["name"], cost=s.get("cost"), traits=list(s.get("traits") or []), unsure=bool(s.get("unsure")),
-                item=bool(s.get("item")), upgrade=s.get("upgrade")))
+                item=bool(s.get("item")), upgrade=s.get("upgrade"),
+                confidence=s.get('confidence', .82 if s.get('_identity_exact') is True else None)))
         while len(slots) < 5:
             slots.append(None)
 
@@ -175,10 +185,14 @@ class GameState:
                     for t in d.get("traits") or []],
             players=[Player(p.get("name"), p.get("hp"), bool(p.get("self")), p.get("slot"), p.get("y")) for p in d.get("players") or []],
             viewing=dict(d['viewing']) if isinstance(d.get('viewing'), dict) else None,
-            augments=[AugmentOption(a.get("name", ""), a.get("desc", ""), a.get("refresh"))
+            augments=[AugmentOption(a.get("name", ""), a.get("desc", ""), a.get("refresh"), a.get("slot"))
                       for a in d.get("augments") or []],
             augments_taken=[name for name in d.get("augments_taken", []) if isinstance(name, str) and name.strip()]
                            if isinstance(d.get("augments_taken"), list) else [],
+            carousel_targets=tuple(CarouselTarget(choice['hero_id'], choice['item_id'])
+                                   for choice in (d.get('carousel_targets') or ()) if isinstance(choice, dict)
+                                   and all(isinstance(choice.get(key), str) and choice[key]
+                                           for key in ('hero_id', 'item_id'))),
             opponent=dict(d["opponent"]) if isinstance(d.get("opponent"), dict) else None,
             placement=d.get("placement"),
             bench=[Unit(u.get("name") or "?", int(u.get("star") or 1), "bench", slot=u.get("slot"),
@@ -223,6 +237,16 @@ class GameState:
     @property
     def bench_free(self) -> int:
         return 9 - len(self.bench)
+
+    @property
+    def board_reliable(self) -> bool:
+        return (self.phase == Phase.PLANNING and not self.viewing and bool(self.board)
+                and (self.board_count is None or self.board_count[0] == len(self.board))
+                and all(unit.known for unit in self.board))
+
+    @property
+    def bench_has_space(self) -> bool:
+        return self.phase == Phase.PLANNING and not self.viewing and self.bench_free > 0
 
     @property
     def shop_names(self) -> list[str | None]:

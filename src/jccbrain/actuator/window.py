@@ -4,6 +4,7 @@ from __future__ import annotations
 import ctypes
 import logging
 import os
+import sys
 import time
 from dataclasses import dataclass
 
@@ -44,6 +45,10 @@ class WindowLocator:
         return info
 
     def _query(self) -> WindowInfo | None:
+        if sys.platform == 'win32':
+            from jccbrain.actuator.win_window import locate
+
+            return locate(self.owner)
         import Quartz
 
         opts = Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements

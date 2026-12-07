@@ -40,6 +40,8 @@ export interface AutopilotStatus {
     augment_selection: "manual" | "auto"; paused: boolean; token: string | null; stage: string | null; can_resume: boolean; reason: string;
 }
 export interface Status {
+    pc_hotkeys?: boolean;
+    pc_companion?: boolean;
     ai_projection?: AiProjection | null;
     buy_projection?: BuyProjection | null;
     assistant_selection?: AssistantSelection;
@@ -49,6 +51,7 @@ export interface Status {
     autopilot: AutopilotStatus | null;
     augment_selection: "manual" | "auto";
     economy_preference: EconomyPreference;
+    scoring_mode?: 'climb_master' | 'linear_avp' | 'tournament_top1';
     scout_unavailable_reason: string;
     scout: ScoutProgress | null;
     hud: {
@@ -99,7 +102,8 @@ export interface Status {
     watch: CompIdentity[];
     augments_taken: string[];
 }
-export type Phase = 'planning' | 'combat' | 'augment' | 'carousel' | 'ended' | 'unknown';
+export type Phase = 'planning' | 'combat' | 'augment' | 'carousel' | 'pve' | 'spectate'
+    | 'dialog' | 'reconnect' | 'ended' | 'unknown';
 export interface EquippedItem {
     name?: string | null;
     [key: string]: unknown;
@@ -172,6 +176,8 @@ export interface Unit {
     traits: string[];
 }
 export interface GameState {
+    capture?: { scene: string; client?: [number, number]; frame?: number; capture_ms?: number; ocr_ms?: number;
+        ocr_regions?: number; advice_ms?: number; message?: string; performance?: { cpu_pct: number; rss_mib: number | null } };
     buy_source?: BuySource;
     item_bench: EquippedItem[];
     stage: string | null;
@@ -180,6 +186,7 @@ export interface GameState {
     gold: number | null;
     interest: number | null;
     level: number | null;
+    odds?: number[] | null;
     xp: [
         number,
         number
@@ -206,6 +213,8 @@ export interface GameState {
     }[];
     board: Unit[];
     bench: Unit[];
+    board_presence?: {name: string; trait: string}[];
+    inspecting_unit?: string | null;
     units_stale: boolean;
     summary: string;
     augments_taken: string[];
@@ -256,7 +265,71 @@ export interface AiProjection {
         season: string; input_epoch: number; stage: string | null; phase: string; fingerprint: string; ready: boolean };
     valid: boolean; text: string; augment: string | null; options: string[]; buy_frame: number;
 }
+export interface PcShopMark {
+    slot: number;
+    name: string;
+    kind: 'gold_core' | 'blue_flex' | 'red_deny';
+    color: string;
+    width: number;
+    badge: string;
+    secondary: string[];
+    urgent: boolean;
+}
+
+export interface PcOpponent {
+    key: string;
+    name: string;
+    hp: number | null;
+    board: string;
+    board_label: string | null;
+    seat: number | null;
+    candidate: boolean | null;
+    inference: { route: string; lock: 'locked' | 'flex' | 'unknown'; contested: string[]; evidence: string } | null;
+    seen: string | null;
+    stale: number | null;
+    positions: { name: string; star: number; x: number; y: number }[];
+}
+
+export type PcHudFrame = {
+    title: string;
+    frame: number | null;
+    shop: PcShopMark[];
+    switch_latency_ms: number;
+    risk_mode: 'climb_master' | 'linear_avp' | 'tournament_top1';
+    scout: { label: string; reason: string; problem: string; busy: boolean; error: string; highlight: boolean };
+} & (
+    { mode: 'normal_econ'; panel: { reason: string; vital: string; third_line: string; unlock: boolean; opponents: PcOpponent[];
+        routes: { label: string; cost: number | null; reason: string; reference_pool: boolean }[] } }
+    | { mode: 'roll_down_minimal'; panel: { gold: number | null; stop_gold: number; stop_met: boolean; idle_remaining_ms: number } }
+    | { mode: 'finals_positioning'; panel: { vital: string; mirror: boolean; opponents: PcOpponent[];
+        position_hint: string; deny: string[]; scout_hint: string } }
+    | { mode: 'carousel'; panel: { observed_count: number;
+        choices: { priority: string; hero_id: string; item_id: string; hero: string; item: string; reason: string }[] } }
+);
+
+export interface PcChatState {
+    session: string;
+    quiet: boolean;
+    turns: {
+        id: string; anchor: string; question: string; text: string; error: string; stale: boolean;
+        status: 'streaming' | 'done' | 'cancelled' | 'error';
+        proposals: { id: string; label: string; reason: string; allowed: boolean; applied: boolean }[];
+    }[];
+}
+
 export interface Advice {
+    pc_hud?: PcHudFrame;
+    live_intel?: {
+        patch: string;
+        augment_stats: { name: string; source: 'dataj' | 'maomi'; stage: string; comp_id: string; cohort: string;
+            avg_placement: number; top4_rate: number; first_place_rate: number; sample_count: number }[];
+        tempo_profiles: { source_id: string; source_url: string; name: string; author: string; notes: Record<string, string> }[];
+        builds?: { rank: number; sample_count: number; units: string[]; owned: string[];
+            avg_placement: number | null; win_rate: number | null }[];
+        augment_offer?: { best_slot: number; reroll_order: number[]; headline: string;
+            economy_picks: number; board_gap: number | null;
+            slots: { index: number; name: string; score: number; action: string; reason: string }[] } | null;
+    };
     ai_source?: AiProjection['source'];
     buy_source?: BuySource;
     selection?: AssistantSelection | Record<string, never>;
@@ -383,6 +456,15 @@ export interface CompRow {
 }
 export interface CompDetail extends CompRow {
     game_version: string | null;
+    dataj_card?: boolean;
+    dataj_round_augments?: { name: string; stage: string; sample_count: number; avg_placement: number;
+        top4_rate: number; first_place_rate: number }[];
+    tempo_profiles?: {
+        source_id: string;
+        author: string;
+        source_url: string;
+        notes: Record<string, string>;
+    }[];
     visualization: CompVisualization;
     traits: string[];
     heroes: {
@@ -430,8 +512,10 @@ export interface CompTrait {
     level_desc: string[]; picture_key: string;
 }
 export interface CompStage {
-    id: string; label: string; origin: 'comp' | 'guide'; source_name: string; population: number | null;
+    id: string; label: string; origin: 'comp' | 'guide' | 'dataj'; source_name: string; population: number | null;
     hero_count: number; other_count: number; units: CompUnit[]; traits: CompTrait[];
+    build?: { rank: number; sample_count: number | null; win_rate: number | null; population_rate: number | null;
+        avg_placement: number | null; top4_rate: number | null; top_rate: number | null; updated_at: string | null };
 }
 export interface CompItemInfo {
     name: string; known: boolean; id: string | null; kind: string | null; description: string;
@@ -508,8 +592,12 @@ export interface CompsResult {
 export type DatabaseKind = 'heroes' | 'traits' | 'items' | 'augments' | 'mechanics' | 'encounters' | 'guides';
 /** Fields returned by db_list; only fields belonging to the requested category are populated. */
 export interface DatabaseEntry {
+    id?: string;
     name: string;
     cost?: number | null;
+    shop_tier?: number;
+    unit_kind?: string;
+    unlocks?: { id: string; description: string; task_tips: string }[];
     traits?: string[];
     attack_range?: number | null;
     skill_name?: string | null;

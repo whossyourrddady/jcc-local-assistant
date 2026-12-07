@@ -27,11 +27,11 @@ def classify_units(rows: list[dict]) -> None:
         row.update(unit_kind="other", variant_of=None, in_pool=0)
         if kind == 1 or (kind == 0 and (not trait_ids or row["cost"] == 0)):
             row["unit_kind"] = "summon"
-        elif kind == 0 and 1 <= row["cost"] <= 5:
+        elif kind == 0 and 1 <= (row.get("shop_tier") or row["cost"]) <= 5:
             visible = _flag(src["showHeroTag"]) if "showHeroTag" in src else _flag(src.get("isVisible"))
             # 没有一星记录的单位不推断为商店单位。
             visible = visible and str(src.get("id", "")).startswith("1")
-            groups[(row["name"], row["cost"])].append((row, visible))
+            groups[(row["name"], row.get("shop_tier") or row["cost"])].append((row, visible))
     for group in groups.values():
         visible = [r for r, show in group if show]
         if not visible:

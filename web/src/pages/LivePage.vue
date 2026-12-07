@@ -68,7 +68,10 @@ async function lockForGame(id: string) {
     catch { /* call reports errors */ }
     finally { locking.value = false; }
 }
-const phaseLabels: Record<Phase, string> = { planning: '准备阶段', combat: '战斗中', augment: '强化选择', carousel: '选秀', ended: '已结束', unknown: '未知阶段' };
+const phaseLabels: Record<Phase, string> = {
+    planning: '准备阶段', combat: '战斗中', augment: '强化选择', carousel: '选秀',
+    pve: '野怪', spectate: '观战', dialog: '弹窗', reconnect: '重连', ended: '已结束', unknown: '未知阶段',
+};
 const comps = computed(() => (advice.value?.comps ?? []).map((comp, index) => ({ ...comp, why: visibleCompReasons(advice.value!, comp), current: index === 0 })));
 const targets = computed(() => targetsByCost(displayTargets.value.map(target => ({ ...target }))));
 const compColumns: TableColumn[] = [

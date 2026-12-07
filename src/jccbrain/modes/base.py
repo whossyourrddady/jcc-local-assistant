@@ -41,6 +41,8 @@ class ModeSink:
 
     def on_scout_changed(self) -> None: ...
 
+    def on_pc_chat(self, chat) -> None: ...
+
     def on_mode_changed(self) -> None: ...
 
     def scout_toast_capable(self) -> bool:
@@ -86,8 +88,12 @@ class Mode(ABC):
     def sleep(self, s: float) -> None:
         self.stop_event.wait(s)
 
+    @property
+    def vision(self):
+        return self.ctx.vision
+
     def read(self, fresh: bool = True) -> GameState:
-        st = self.ctx.vision.read(fresh)
+        st = self.vision.read(fresh)
         self.sink.on_state(st)
         return st
 
@@ -97,10 +103,13 @@ class Mode(ABC):
     def _selection_changed(self, selection: dict) -> None:
         """仅辅助模式使用；其他模式候选范围保持不变。"""
 
-    def compute_advice(self, state: GameState, *, new_game: bool = False) -> Advice:
+    def _advice_inputs(self, state: GameState) -> dict:
+        return {}
+
+    def compute_advice(self, state: GameState, *, new_game: bool = False, advance_game: bool = True) -> Advice:
         if new_game:
             self._game_watcher = GameWatcher()
-        new_game = self._game_watcher.update(state) or new_game
+        new_game = (advance_game and self._game_watcher.update(state)) or new_game
         if new_game:
             self._on_new_game()
         if new_game or self._season_id != self.ctx.db.season_id:
@@ -135,7 +144,8 @@ class Mode(ABC):
         args = {'selection': selection} if selection is not None else {}
         adv = self.ctx.advisor.advise(state, selection['lock_id'] if selection is not None else self.ctx.effective_lock_id(), self.ctx.extra_taken,
                                       tracker=self.tracker, watch_ids=selection['watch_ids'] if selection is not None else self.ctx.game_watch_ids,
-                                      shop_stats=self.shop_stats, augments_taken=self.ctx.game_augments, **args)
+                                      shop_stats=self.shop_stats, augments_taken=self.ctx.game_augments,
+                                      **args, **self._advice_inputs(state))
         return adv
 
     def advise(self, state: GameState) -> Advice:
@@ -192,7 +202,7 @@ class ModeRunner:
     def _run(self, mode: Mode) -> None:
         reason = "完成"
         try:
-            self.ctx.vision.start()
+            mode.vision.start()
             reason = mode.loop()
         except AbortError as e:
             reason = f"已中止：{e}"

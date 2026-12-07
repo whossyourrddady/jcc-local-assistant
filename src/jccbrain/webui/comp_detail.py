@@ -10,6 +10,7 @@ if TYPE_CHECKING:
     from jccbrain.data.models import Comp, Guide, GuideHero
 
 from jccbrain.data.positions import parse_pos
+from jccbrain.core.paths import var_dir
 
 
 SECTIONS = [('early_info', '前期过渡'), ('d_time', 'D 牌节奏'), ('location_info', '站位思路'),
@@ -61,6 +62,32 @@ def _guide_units(guide: Guide, heroes: list[GuideHero], roles: dict[str, str] | 
              'position': h.position, 'items': list(h.items)} for h in heroes]
 
 
+def dataj_card_path(comp: Comp, db: GameDB):
+    return var_dir() / 'dataj_cards' / db.season_id / comp.game_version / f'{comp.id}.png'
+
+
+def _dataj_stages(comp: Comp, db: GameDB) -> list[dict]:
+    stages = []
+    for build in db.comp_builds(comp.id):
+        detail = build['details']
+        if detail.get('version') and detail['version'] != comp.game_version:
+            continue
+        units = []
+        for row in build['heroes']:
+            hero = db.heroes.get(row['hero_id'])
+            name = row['name'] or (hero.name if hero else f"待映射 {row['hero_id']}")
+            units.append({'name': name, 'hero_id': row['hero_id'], 'unit_type': hero.unit_kind if hero else '待映射',
+                          'is_hero': bool(hero and (hero.in_pool or hero.unit_kind == 'variant')),
+                          'cost': hero.cost if hero else None, 'role': '', 'target_star': None,
+                          'source_star': row['star'], 'position': row['position'], 'items': []})
+        label = f"{build['people']} 人口 · 变阵 {build['rank']}"
+        stage = _stage(f"dataj:{build['people']}:{build['rank']}", label, units, db,
+                       origin='dataj', source_name=comp.name, population=build['people'])
+        stage['build'] = {**detail, 'rank': build['rank'], 'sample_count': build['sample_count'], 'win_rate': build['win_rate']}
+        stages.append(stage)
+    return stages
+
+
 def static_detail(comp: Comp, guide: Guide | None, db: GameDB) -> dict:
     """guide 必须取自经过来源过滤的 comp，不沿原始库反查其他关联攻略。"""
     stages = []
@@ -73,6 +100,8 @@ def static_detail(comp: Comp, guide: Guide | None, db: GameDB) -> dict:
                   'role': '主C' if h.is_carry else '副C' if h.is_subcarry else '核心' if h.is_core else '',
                   'target_star': h.star_target, 'source_star': None, 'position': h.position, 'items': list(h.items)} for h in comp.heroes]
         stages.append(_stage('comp', '成型', units, db, origin='comp', source_name=comp.name))
+    if comp.source == 'dataj':
+        stages.extend(_dataj_stages(comp, db))
     if guide:
         def order(phase):
             return (0 if phase == 'early' else 1 if phase == 'mid' else 2 if phase.startswith('L') else 3,

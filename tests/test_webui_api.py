@@ -27,12 +27,14 @@ from jccbrain.webui.events import WebLogHandler, WebSink
 
 
 PUBLIC_METHODS = set('''app_info status icons start_mode stop_mode autoroll_defaults settings_schema save_settings feature_settings save_feature_settings
-set_dry_run set_llm_enabled set_llm_preset llm_presets test_llm seasons switch_season set_source sync db_stats
-comps comp_detail lock_comp_for_game set_default_lock_comp set_watch_comps db_list hero_options odds_calc odds_simulate odds_import_target live_basics population_preview
+set_dry_run set_llm_enabled set_llm_preset llm_presets test_llm llm_models pc_ask pc_hud pc_rolldown pc_companion pc_hotkeys pc_label_unit pc_calibrate_preview seasons switch_season set_source sync db_stats
+comps comp_detail dataj_card lock_comp_for_game set_default_lock_comp set_watch_comps db_list hero_options odds_calc odds_simulate odds_import_target live_basics population_preview
 check_vision check_executor choose_replay browse_file label_units_info label_units calibrate_points
 calibrate_capture calibrate_save set_window hud_toggle hud_panel_toggle
 window_drag_regions scout_now scout_stop autopilot_resume'''.split())
 PUBLIC_METHODS.update({'comp_presets','save_comp_preset','select_comp_preset','delete_comp_preset'})
+PUBLIC_METHODS.update({'pc_chat_send', 'pc_chat_state', 'pc_chat_cancel', 'pc_chat_clear', 'pc_chat_apply_action',
+                       'pc_risk_mode'})
 
 
 @pytest.fixture(autouse=True)
@@ -243,7 +245,7 @@ def test_stop_order_is_guard_then_runner(setup_api, monkeypatch):
     assert order == [('guard', '手动停止'), ('runner', None)]
 
 
-def test_sources_can_all_be_disabled_and_sync_requires_one(setup_api):
+def test_sync_runs_with_legacy_sources_disabled(setup_api, monkeypatch):
     api, ctx, _ = setup_api
     assert data(api.set_source('official', False))['dataj']
     assert data(api.set_source('ingame', False))['dataj']
@@ -251,9 +253,11 @@ def test_sources_can_all_be_disabled_and_sync_requires_one(setup_api):
     assert result == {'official': False, 'ingame': False, 'dataj': False,
                       'message': '三个数据源都已关闭，没有可推荐的阵容'}
     assert not ctx.settings.data.source_official
-    assert api.sync(False)['error'] == '至少要选一个数据源'
-    assert api.sync(False, True)['error'] == '至少要选一个数据源'
-    assert not api._syncing and api._sync_thread is None
+    called = []
+    monkeypatch.setattr(api, '_sync_worker', lambda *args: called.append(args))
+    assert data(api.sync(False, True))['started']
+    api._sync_thread.join()
+    assert called == [(ctx.db.path, ctx.db.season_id, False, True)]
 
 
 def test_settings_schema_hides_season_and_marks_secret(setup_api):
@@ -536,6 +540,7 @@ def test_label_units_mapping_and_unknown_names_are_skipped(setup_api):
 def test_vision_and_executor_checks_are_read_only(setup_api, monkeypatch):
     api, ctx, _ = setup_api
     model = GameState.from_dict(make_state())
+    ctx.settings.vision.backend = 'replay'
     ctx.vision = SimpleNamespace(start=Mock(), read=lambda: model, stop=Mock())
     assert data(api.check_vision()) == {'summary': model.summary(), 'shop': [None] * 5}
     ctx.locator = SimpleNamespace(find=lambda _: None)
@@ -586,7 +591,8 @@ def test_dry_run_stops_acting_mode(setup_api):
 
 
 @pytest.mark.parametrize("initial_failure", [False, True])
-def test_app_lifecycle_initial_status_auto_sync_and_cleanup(setup_api, monkeypatch, caplog, initial_failure):
+@pytest.mark.parametrize('platform', ['darwin', 'win32'])
+def test_app_lifecycle_initial_status_auto_sync_and_cleanup(setup_api, monkeypatch, caplog, initial_failure, platform):
     from jccbrain.webui import app
 
     _, ctx, _ = setup_api
@@ -601,7 +607,13 @@ def test_app_lifecycle_initial_status_auto_sync_and_cleanup(setup_api, monkeypat
         def close(self):
             self.close_count += 1
     monkeypatch.setattr(app, 'MainWindowStartup', Startup)
-    monkeypatch.setattr(ctx, 'sync_all_seasons', lambda details, progress, only_needed, db: [])
+    monkeypatch.setattr(app, 'sys', SimpleNamespace(platform=platform))
+    check_season = Mock(return_value=[(ctx.db.season_id, None, '19.19.1')])
+    sync_current = Mock(side_effect=lambda details, progress, db: db.stats())
+    sync_all = Mock(return_value=[])
+    monkeypatch.setattr(ctx, 'seasons_needing_sync', check_season)
+    monkeypatch.setattr(ctx, 'sync', sync_current)
+    monkeypatch.setattr(ctx, 'sync_all_seasons', sync_all)
     monkeypatch.setattr(ctx, 'close', lambda: order.append('ctx.close'))
     monkeypatch.setattr(app, 'AppContext', lambda: ctx)
     if initial_failure:
@@ -615,12 +627,16 @@ def test_app_lifecycle_initial_status_auto_sync_and_cleanup(setup_api, monkeypat
             return real_emit(self)
         monkeypatch.setattr(Api, '_emit_status', emit_once_failure)
     class Signal:
-        def __init__(self):
+        def __init__(self) -> None:
             self.callbacks = []
+            self.fired = False
         def __iadd__(self, callback):
             self.callbacks.append(callback)
             return self
-        def fire(self):
+        def is_set(self) -> bool:
+            return self.fired
+        def fire(self) -> None:
+            self.fired = True
             for callback in self.callbacks:
                 callback()
     class Index:
@@ -638,7 +654,7 @@ def test_app_lifecycle_initial_status_auto_sync_and_cleanup(setup_api, monkeypat
         def attach(self, evaluate):
             self.evaluate = evaluate
         def detach(self, key):
-            assert key == 'main'
+            assert key in ('main', 'pc-companion')
         def close(self):
             order.append('bus.close')
     class Timer:
@@ -652,13 +668,15 @@ def test_app_lifecycle_initial_status_auto_sync_and_cleanup(setup_api, monkeypat
     bus = FakeBus()
     def create_window(*args, **kwargs):
         window = SimpleNamespace(events=SimpleNamespace(loaded=Signal(), shown=Signal(), closed=Signal()),
-                                 evaluate_js=lambda script: None, api=kwargs['js_api'])
+                                 evaluate_js=lambda script: None, api=kwargs['js_api'], destroy=Mock(), title=args[0])
         created.append(window)
         return window
     def start(**kwargs):
         window = created[0]
         assert len(startups) == 1 and startups[0].window is window
         window.events.shown.fire()
+        if platform == 'win32':
+            created[1].events.shown.fire()
         window.events.loaded.fire()
         assert len(timers) == 1 and timers[0].seconds == 1.5
         if initial_failure:
@@ -685,6 +703,16 @@ def test_app_lifecycle_initial_status_auto_sync_and_cleanup(setup_api, monkeypat
     assert order[-3:] == ['runner.stop', 'bus.close', 'ctx.close']
     assert startups[0].shown_count == 1
     assert startups[0].close_count == 2  # closed 回调及主 runloop 退出后的幂等清理。
+    if platform == 'win32':
+        assert [window.title for window in created] == ['金铲铲大脑', '金铲铲伴随面板']
+        created[1].destroy.assert_called_once()
+        check_season.assert_called_once_with(current_only=True)
+        sync_current.assert_called_once()
+        sync_all.assert_not_called()
+    else:
+        check_season.assert_not_called()
+        sync_current.assert_not_called()
+        sync_all.assert_called_once()
     assert '后台同步开始' in caplog.text
     for stage in ('AppContext 创建完成', '窗口创建完成', 'loaded', '首次 status 已推送',
                   'auto_sync 开始', 'auto_sync 结束'):
@@ -1099,6 +1127,7 @@ def test_autopilot_resume_rejects_idle_stale_instance_and_applies_next_default_o
 @pytest.fixture
 def preview_api(setup_api, board_comp):
     api, ctx, bus = setup_api
+    ctx.settings.data.source_official = True
     state = GameState.from_dict(make_state(odds=[100, 0, 0, 0, 0], board_count=[6, 6]))
     advice = ctx.advisor.advise(state, '104')
     api._on_state(state)

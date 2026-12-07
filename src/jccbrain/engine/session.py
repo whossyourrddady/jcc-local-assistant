@@ -10,6 +10,10 @@ class GameWatcher:
         self._ended = False
         self._early_frames = 0
 
+    @property
+    def pending_reset(self) -> bool:
+        return self._early_frames > 0
+
     def update(self, state: GameState) -> bool:
         stage = state.stage_tuple
         ended_before = self._ended

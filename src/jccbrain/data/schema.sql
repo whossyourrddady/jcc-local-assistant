@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS heroes (
     id            TEXT NOT NULL,
     name          TEXT NOT NULL,
     cost          INTEGER NOT NULL,
+    shop_tier     INTEGER,
     traits        TEXT NOT NULL,      -- JSON: ["永恒之森", "护卫"]
     trait_ids     TEXT NOT NULL,      -- JSON: ["450", "341"]
     in_pool       INTEGER NOT NULL,   -- 赛季内静态的普通卡池候选，不含当前对局解锁状态
@@ -220,6 +221,7 @@ CREATE TABLE IF NOT EXISTS comp_builds (
     win_rate     REAL,
     sample_count INTEGER,
     heroes       TEXT,                -- JSON: [{hero_id, name, star, position}]
+    details      TEXT NOT NULL DEFAULT '{}',  -- DataJ 变阵统计、人口口径和来源版本
     PRIMARY KEY (season_id, comp_id, people, rank)
 );
 
@@ -281,4 +283,37 @@ CREATE TABLE IF NOT EXISTS guide_heroes (
     is_carry  INTEGER,
     items     TEXT,                   -- JSON: [装备 id]
     PRIMARY KEY (season_id, guide_id, phase, sort)
+);
+-- 额外的统计按补丁、站点、阵容范围和回合保留。空 comp_id 表示全局。
+CREATE TABLE IF NOT EXISTS augment_stats (
+    season_id       TEXT NOT NULL,
+    patch           TEXT NOT NULL,
+    source          TEXT NOT NULL,
+    comp_id         TEXT NOT NULL,
+    stage           TEXT NOT NULL,
+    augment_id      TEXT NOT NULL,
+    name            TEXT NOT NULL,
+    cohort          TEXT NOT NULL,
+    sample_count    INTEGER NOT NULL,
+    avg_placement   REAL NOT NULL,
+    top4_rate       REAL NOT NULL,
+    first_place_rate REAL NOT NULL,
+    source_play_rate REAL,
+    updated_at      TEXT NOT NULL,
+    fetched_at      TEXT NOT NULL,
+    PRIMARY KEY (season_id, patch, source, comp_id, stage, augment_id)
+);
+
+CREATE TABLE IF NOT EXISTS comp_tempo_profiles (
+    season_id      TEXT NOT NULL,
+    patch          TEXT NOT NULL,
+    source_id      TEXT NOT NULL,
+    comp_id        TEXT NOT NULL,
+    name           TEXT NOT NULL,
+    author         TEXT NOT NULL,
+    source_url     TEXT NOT NULL,
+    published_at   TEXT NOT NULL,
+    fetched_at     TEXT NOT NULL,
+    notes          TEXT NOT NULL,
+    PRIMARY KEY (season_id, patch, source_id)
 );

@@ -58,6 +58,11 @@ class Hero:
     variant_of: str | None = None
     unit_kind: str = "other"
     unlock_conditions: tuple[UnlockCondition, ...] = ()
+    shop_tier: int | None = None
+
+    @property
+    def tier(self) -> int:
+        return self.shop_tier if self.shop_tier is not None else self.cost
 
     @property
     def pool_id(self) -> str:

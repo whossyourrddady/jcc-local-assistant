@@ -1,4 +1,4 @@
-"""命令行三源覆盖、渠道标签与默认关联去重，不访问网络。"""
+"""DataJ 在线同步入口、历史阵容渠道标签与去重。"""
 from itertools import combinations
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -10,22 +10,21 @@ from jccbrain.core.settings import Settings
 from test_ingame_sources import channels
 
 
-@pytest.mark.parametrize('picked', [None] + [','.join(group) for size in (1, 2, 3)
-                                         for group in combinations(('official', 'ingame', 'dataj'), size)])
-def test_explicit_cli_sources_override_all_three_flags(monkeypatch, picked):
+def test_cli_sync_uses_default_dataj_settings(monkeypatch):
     settings = Settings()
-    settings.data.source_official = settings.data.source_dataj = False
     ctx = SimpleNamespace(settings=settings, sync=Mock())
     monkeypatch.setattr(cli, '_ctx', lambda _: ctx)
-    args = cli.build_parser().parse_args(['db', 'sync'] + (['--sources', picked] if picked else []))
+    args = cli.build_parser().parse_args(['db', 'sync'])
     assert args.func(args) == 0
-    assert {key for key in ('official', 'ingame', 'dataj') if getattr(settings.data, 'source_' + key)} == (
-        set(picked.split(',')) if picked else {'ingame'})
+    assert settings.data.source_dataj
+    assert not settings.data.source_official and not settings.data.source_ingame
     ctx.sync.assert_called_once_with(details=True, progress=print, season_id=None)
 
 
-@pytest.mark.parametrize('value', ['unknown', 'official,bad', '', ' , '])
-def test_cli_rejects_unknown_or_empty_sources_before_sync(value):
+@pytest.mark.parametrize('value', [
+    ','.join(group) for size in (1, 2, 3) for group in combinations(('official', 'ingame', 'dataj'), size)
+] + ['unknown', 'official,bad', '', ' , '])
+def test_cli_rejects_retired_sources_option_before_sync(value):
     with pytest.raises(SystemExit) as exc:
         cli.build_parser().parse_args(['db', 'sync', '--sources', value])
     assert exc.value.code == 2

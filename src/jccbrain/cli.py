@@ -21,10 +21,11 @@ def setup_logging(verbose: bool = False) -> None:
     fh = RotatingFileHandler(paths.log_dir() / "jcc.log", maxBytes=2_000_000, backupCount=3, encoding="utf-8")
     fh.setFormatter(fmt)
     root.addHandler(fh)
-    sh = logging.StreamHandler()
-    sh.setFormatter(logging.Formatter("%(message)s"))
-    sh.setLevel(logging.DEBUG if verbose else logging.WARNING)
-    root.addHandler(sh)
+    if sys.stderr is not None:
+        sh = logging.StreamHandler()
+        sh.setFormatter(logging.Formatter("%(message)s"))
+        sh.setLevel(logging.DEBUG if verbose else logging.WARNING)
+        root.addHandler(sh)
 
 
 def _ctx(args):
@@ -41,24 +42,9 @@ def _ctx(args):
 
 
 # ---------------------------------------------------------------- 数据
-def _source_names(value: str) -> frozenset[str]:
-    picked = frozenset(x.strip() for x in value.split(',') if x.strip())
-    unknown = picked - {'official', 'ingame', 'dataj'}
-    if unknown:
-        raise argparse.ArgumentTypeError('未知的数据源：' + '、'.join(sorted(unknown)))
-    if not picked:
-        raise argparse.ArgumentTypeError('至少要选一个数据源：official,ingame,dataj')
-    return picked
-
-
 def cmd_db_sync(args) -> int:
     ctx = _ctx(args)
     d = ctx.settings.data
-    if args.sources is not None:
-        picked = args.sources
-        d.source_official, d.source_ingame, d.source_dataj = (source in picked for source in ('official', 'ingame', 'dataj'))
-    if args.official_version:
-        d.official_version = args.official_version
     if args.version:
         d.game_version = args.version
     if args.all:
@@ -102,36 +88,83 @@ def cmd_db_stats(args) -> int:
     return 0
 
 
+def cmd_db_intel(args) -> int:
+    db = _ctx(args).db
+    try:
+        if args.augment:
+            rows = [r for r in db.augment_stats if r['name'] == args.augment and r['comp_id'] == args.comp
+                    and (args.stage is None or r['stage'] == args.stage)]
+            print(json.dumps(rows, ensure_ascii=False, indent=2))
+            return 0 if rows else 1
+        print(json.dumps(db.tempo_profiles, ensure_ascii=False, indent=2))
+        return 0
+    finally:
+        db.close()
+
+
+def cmd_capture_test(args) -> int:
+    if sys.platform != 'win32':
+        print('这个取帧检查使用 Windows Graphics Capture。')
+        return 2
+    if not 1 <= args.frames <= 120:
+        print('测试帧数须在 1 到 120 之间。')
+        return 2
+    from jccbrain.actuator.window import WindowLocator
+    from jccbrain.core.settings import Settings
+    from jccbrain.vision.eye.capture import CaptureError
+    from jccbrain.vision.eye.win_capture import WinWindowCapture, has_visible_content
+
+    capture = WinWindowCapture(WindowLocator(Settings.load().actuator.window_owner))
+    elapsed = []
+    usable = 0
+    window = None
+    try:
+        for _ in range(args.frames):
+            start = time.perf_counter()
+            frame, window = capture.grab()
+            elapsed.append(round((time.perf_counter() - start) * 1000, 1))
+            usable += has_visible_content(frame)
+    except CaptureError as exc:
+        print(str(exc))
+        return 1
+    finally:
+        capture.close()
+    print(json.dumps({'backend': 'WGC', 'process': window.owner, 'client': [window.width, window.height],
+                      'frames': len(elapsed), 'non_uniform_frames': usable, 'wait_ms': elapsed}, ensure_ascii=False))
+    return 0 if usable == args.frames else 1
+
+
 def cmd_db_check(args) -> int:
-    """只读官方目录与版本索引，不拉英雄/阵容等数据文件。"""
-    from jccbrain.data.official import OfficialClient, OfficialError
+    """检查 DataJ 的公开版本索引。"""
+    from jccbrain.core.seasons import DATAJ_SEASONS
+    from jccbrain.data.dataj import DatajClient, DatajError
 
     ctx = _ctx(args)
-    official = OfficialClient()
     try:
-        # 沿用应用既有检查流程；再读取各赛季最新值，避免把查询失败当作“已最新”。
-        ctx.seasons_needing_sync()
         synced = ctx.db.synced_seasons()
         rows = []
-        for s in ctx.db.catalog():
-            local = (synced.get(s.id) or {}).get("game_version")
+        for s in DATAJ_SEASONS:
+            info = synced.get(s.id) or {}
+            local = info.get('stats_version')
+            dataj = DatajClient(ctx.settings.data.base_url, s.dataj_set, ctx.settings.data.request_interval_s)
             try:
-                newest = official.find_version(s).get("version")
+                newest = dataj.latest_version()
                 if not newest:
-                    raise OfficialError("版本索引缺少版本号")
-                state = "需要同步" if newest != local else "已是最新"
-            except OfficialError as e:
+                    raise DatajError("版本索引缺少版本号")
+                state = '已是最新' if info.get('data_source') == 'dataj' and newest == local else '需要同步'
+            except DatajError as e:
                 newest, state = None, f"无法确认：{e}"
+            finally:
+                dataj.close()
             rows.append({"season_id": s.id, "season": s.label, "local": local, "latest": newest, "status": state})
         if args.json:
             print(json.dumps(rows, ensure_ascii=False, indent=2))
         else:
             for row in rows:
                 print(f"{row['season_id']} {row['season']}：本地 {row['local'] or '未同步'} / "
-                      f"官方 {row['latest'] or '未知'}，{row['status']}")
+                      f"DataJ {row['latest'] or '未知'}，{row['status']}")
         return 1 if any(row["latest"] is None for row in rows) else 0
     finally:
-        official.close()
         ctx.close()
 
 
@@ -153,7 +186,7 @@ def cmd_db_diff(args) -> int:
             print(result["note"])
         return 0
     except ArchiveError as e:
-        print(f"无法比较：{e}。请先用 jcc db sync --season <赛季> --official-version <版本> 保存相应存档。")
+        print(f"无法比较本地历史快照：{e}")
         return 1
     finally:
         ctx.close()
@@ -201,6 +234,9 @@ def cmd_odds(args) -> int:
     from jccbrain.engine.odds import PoolState, hit_odds
 
     ctx = _ctx(args)
+    if not ctx.rules.pool_odds_available:
+        print('本赛季需要当局解锁状态及卡池权重，暂无法计算单卡概率')
+        return 1
     pool = PoolState.from_db(ctx.db, ctx.rules, Counter(_parse_taken(args.taken)))
     for name in args.names:
         o = hit_odds(pool, name, args.level, args.need)
@@ -219,6 +255,9 @@ def cmd_rolldown(args) -> int:
     from jccbrain.engine.odds import PoolState, simulate_rolldown
 
     ctx = _ctx(args)
+    if not ctx.rules.pool_odds_available:
+        print('本赛季需要当局解锁状态及卡池权重，暂无法模拟搜牌')
+        return 1
     pool = PoolState.from_db(ctx.db, ctx.rules, Counter(_parse_taken(args.taken)))
     targets = {}
     for t in args.targets:
@@ -418,14 +457,10 @@ def _vision_files(args) -> int:
 
 def cmd_llm(args) -> int:
     """test：测试连接；ask：读一帧（或回放第一帧）后，打印规则建议和大模型建议。"""
-    from jccbrain.engine.llm import LLMClient
+    from jccbrain.engine.llm import LLMClient, LLMError, api_key_for
 
     ctx = _ctx(args)
     cfg = ctx.settings.llm
-    if not (cfg.api_key or __import__("os").environ.get("JCC_LLM_API_KEY")) or not cfg.model:
-        print("还没配置大模型：jcc config set llm.api_key <KEY>；jcc config set llm.model <模型名>")
-        return 1
-    client = LLMClient(cfg)
     if args.action == "preset":
         from jccbrain.engine.llm import PRESETS, apply_preset
 
@@ -437,8 +472,17 @@ def cmd_llm(args) -> int:
         ctx.settings.save()
         print(f"已切换到「{p.title}」：{p.model}，平时 {p.effort}，海克斯 {p.effort_augment}")
         return 0
+    if not (cfg.model and api_key_for(cfg)):
+        print('还没配置大模型。请在设置里选模型，OpenAI 官方密钥可从 var/.env 读取。')
+        return 1
+    client = LLMClient(cfg)
     if args.action == "test":
-        print(f"{cfg.provider} {cfg.base_url} {cfg.model}（思考 {cfg.reasoning_effort or '默认'}）→ {client.ping()}")
+        try:
+            result = client.ping()
+        except LLMError as exc:
+            print(str(exc))
+            return 1
+        print(f"{cfg.provider} {cfg.base_url} {cfg.model}（思考 {cfg.reasoning_effort or '默认'}）→ {result}")
         return 0
     st = ctx.vision.read()
     adv = ctx.advisor.advise(st, ctx.effective_lock_id(), ctx.extra_taken)
@@ -475,13 +519,15 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--quick", action="store_true", help="只同步基础数据与阵容排行，不拉每个阵容的详情")
     s.add_argument("--version", help="dataj 统计版本，如 18.4（默认最新）")
     s.add_argument("--season", help="指定赛季（官方 id，如 16_S19；默认当前赛季）")
-    s.add_argument("--all", action="store_true", help="同步官网列出的全部赛季（默认只同步没同步过或官方有新版本的）")
+    s.add_argument("--all", action="store_true", help="同步 DataJ 收录的全部赛季")
     s.add_argument("--force", action="store_true", help="和 --all 一起用：不管版本，全部重新同步")
-    s.add_argument("--sources", type=_source_names,
-                   help="本次来源，逗号分隔：official（官网推荐）,ingame（微社区）,dataj（统计）；显式覆盖全部三项。官网/微社区共用完整官方同步，默认按设置")
-    s.add_argument("--official-version", help="官方资料库版本，如 18.18.5（默认最新）")
     s.set_defaults(func=cmd_db_sync)
     db.add_parser("stats", help="数据库统计").set_defaults(func=cmd_db_stats)
+    s = db.add_parser("intel", help="查看当季已核对的运营攻略，或按名称查询强化统计")
+    s.add_argument("--augment", help="强化符文名称")
+    s.add_argument("--stage", choices=("2-1", "3-2", "4-2", "all"), help="按回合筛选")
+    s.add_argument("--comp", default="", help="DataJ 阵容 ID，留空看全局")
+    s.set_defaults(func=cmd_db_intel)
     s = db.add_parser("check", help="检查各赛季官方最新版本（不下载数据文件）")
     s.add_argument("--json", action="store_true", help="输出 JSON")
     s.set_defaults(func=cmd_db_check)
@@ -494,6 +540,11 @@ def build_parser() -> argparse.ArgumentParser:
     s = db.add_parser("season", help="列出赛季；带 id 或名称则切换当前赛季：jcc db season 18_S19")
     s.add_argument("season_id", nargs="?")
     s.set_defaults(func=cmd_db_season)
+
+    capture = sub.add_parser('capture', help='检查 Windows 游戏窗口实时取帧').add_subparsers(dest='capture_cmd', required=True)
+    s = capture.add_parser('test', help='读取一组连续的游戏客户区帧')
+    s.add_argument('--frames', type=int, default=10)
+    s.set_defaults(func=cmd_capture_test)
 
     s = sub.add_parser("comps", help="推荐阵容排行")
     s.add_argument("--top", type=int, default=20)
@@ -550,7 +601,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("value", nargs="?")
     s.set_defaults(func=cmd_config)
 
-    s = sub.add_parser("llm", help="大模型：test 测试连接 / ask 问一次 / preset 切换档位（fast/balanced/deep）")
+    s = sub.add_parser("llm", help="大模型：test 测试连接 / ask 问一次 / preset 切换档位")
     s.add_argument("action", choices=["test", "ask", "preset"])
     s.add_argument("name", nargs="?", help="preset 的档位名，省略则列出全部")
     s.add_argument("--replay", help="ask 时用回放代替实时画面")

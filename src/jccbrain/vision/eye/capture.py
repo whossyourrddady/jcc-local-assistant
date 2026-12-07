@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 import queue
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -169,6 +170,13 @@ def cgimage_to_bgr(cg) -> np.ndarray:
 
 def load_image(path) -> np.ndarray:
     """读本地截图（ImageIO 解码 + 同样的色彩转换），用于回放与回归测试。"""
+    if sys.platform == 'win32':
+        import cv2
+
+        image = cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if image is None:
+            raise CaptureError(f'读不了图片：{path}')
+        return image
     import Quartz
     from Foundation import NSURL
 

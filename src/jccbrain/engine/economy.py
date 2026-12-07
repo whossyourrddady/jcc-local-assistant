@@ -10,9 +10,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
+from typing import TYPE_CHECKING
 
 from jccbrain.core.models import GameState, Phase
 from jccbrain.core.rules import SetRules, stage_key
+
+if TYPE_CHECKING:
+    from jccbrain.engine.match_observations import PlayerVitalState
 
 
 class EconAction(str, Enum):
@@ -52,11 +56,13 @@ def hp_rank(state: GameState) -> tuple[int, int] | None:
 
 
 def decide(state: GameState, rules: SetRules, style: str = "fast8", carry_cost: int = 4,
-           preference: str = "adaptive") -> EconDecision:
+           preference: str = "adaptive", vital: PlayerVitalState | None = None) -> EconDecision:
     stage, gold, level = state.stage_tuple, state.gold, state.level
     if stage is None or gold is None or level is None:
         return EconDecision(EconAction.NONE, "读不到阶段/金币/等级，暂不给运营建议")
-    hp = state.hp if state.hp is not None else 100
+    if state.hp is None:
+        return EconDecision(EconAction.NONE, '血量待识别，保留当前经济，先看可见的即时补强', keep_gold=gold)
+    hp = state.hp
     xp_cur, xp_need = state.xp or (0, rules.xp_to_next.get(level, 99))
     if xp_need <= xp_cur:   # 误读（如「9/0」），按规则表算
         xp_cur, xp_need = 0, rules.xp_to_next.get(level, 99)
@@ -64,7 +70,7 @@ def decide(state: GameState, rules: SetRules, style: str = "fast8", carry_cost: 
     sk = stage_key(stage)
 
     # 1. 血量危急：保命
-    if hp <= 30 and sk >= 401:
+    if vital is None and hp <= 30 and sk >= 401:
         return EconDecision(EconAction.ALL_IN, f"血量 {hp}，必须梭哈提升战力", keep_gold=0, roll_budget=gold)
 
     ranking = (state.hp_rank or hp_rank(state)) if sk >= 401 else None

@@ -14,6 +14,7 @@ import AssistantPage from './pages/AssistantPage.vue';
 import AutoRollPage from './pages/AutoRollPage.vue';
 import AutopilotPage from './pages/AutopilotPage.vue';
 import LivePage from './pages/LivePage.vue';
+import PcAssistantPage from './pages/PcAssistantPage.vue';
 import LogsPage from './pages/LogsPage.vue';
 import CompsPage from './pages/CompsPage.vue';
 import CompPresetsPage from './pages/CompPresetsPage.vue';
@@ -24,6 +25,7 @@ import { useAppStore } from './stores/app';
 import { initTheme } from './composables/theme';
 import { registerShortcuts } from './composables/shortcuts';
 import { navigation } from './navigation';
+import { isWindows } from './platform';
 import './styles/tokens.css';
 import './styles/base.css';
 import './styles/browser.css';
@@ -42,21 +44,29 @@ window.__jcc_emit = event => {
         pending.push(event);
 };
 initTheme();
-const floating = /^#\/hud(?:-panel|-toast)?(?:\?|$)/.test(location.hash);
+if (isWindows) document.documentElement.classList.add('windows-client');
+// Windows pywebview normalizes slashes in fragments on local file paths.
+if (isWindows && location.hash === '#pc-companion') history.replaceState(history.state, '', '#/pc-companion');
+if (isWindows && location.hash === '#/pc-companion') document.documentElement.classList.add('pc-companion-window');
+const floating = !isWindows && /^#\/hud(?:-panel|-toast)?(?:\?|$)/.test(location.hash);
 if (floating) {
     document.documentElement.classList.add('hud-window');
     document.documentElement.dataset.theme = 'dark';
 }
 const router = createRouter({ history: createWebHashHistory(), routes: [
-        { path: '/', redirect: '/live' },
-        ...navigation.map(item => ({ path: item.path, component: ({ '/live': LivePage, '/odds': OddsPage, '/logs': LogsPage, '/comps': CompsPage, '/comp-presets': CompPresetsPage, '/db': DatabasePage, '/assistant': AssistantPage, '/autoroll': AutoRollPage, '/autopilot': AutopilotPage } as const)[item.path as '/live' | '/odds' | '/logs' | '/comps' | '/comp-presets' | '/db' | '/assistant' | '/autoroll' | '/autopilot'], meta: { title: item.title } })),
-        { path: '/gallery', component: GalleryPage, meta: { title: '组件展示' } },
-        { path: '/hud', component: HudOverlay, meta: { floating: true } },
-        { path: '/hud-toast', component: HudToast, meta: { floating: true } },
-        { path: '/hud-panel', component: HudPanel, meta: { floating: true } },
-        { path: '/:pathMatch(.*)*', redirect: '/live' },
+        { path: '/', redirect: navigation[0]!.path },
+        ...navigation.map(item => ({ path: item.path, component: ({ '/pc-assistant': PcAssistantPage, '/live': LivePage, '/odds': OddsPage, '/logs': LogsPage, '/comps': CompsPage, '/comp-presets': CompPresetsPage, '/db': DatabasePage, '/assistant': AssistantPage, '/autoroll': AutoRollPage, '/autopilot': AutopilotPage } as const)[item.path as '/pc-assistant' | '/live' | '/odds' | '/logs' | '/comps' | '/comp-presets' | '/db' | '/assistant' | '/autoroll' | '/autopilot'], meta: { title: item.title } })),
+        ...(isWindows ? [{ path: '/pc-companion', component: PcAssistantPage, meta: { floating: true } }] : []),
+        ...(isWindows ? [] : [
+            { path: '/gallery', component: GalleryPage, meta: { title: '组件展示' } },
+            { path: '/hud', component: HudOverlay, meta: { floating: true } },
+            { path: '/hud-toast', component: HudToast, meta: { floating: true } },
+            { path: '/hud-panel', component: HudPanel, meta: { floating: true } },
+        ]),
+        { path: '/:pathMatch(.*)*', redirect: navigation[0]!.path },
     ] });
-setAutoRollNavigation(() => { void router.push('/autoroll'); });
+if (!isWindows)
+    setAutoRollNavigation(() => { void router.push('/autoroll'); });
 const app = createApp(App);
 router.afterEach(() => { void nextTick().then(refreshWindowDragRegions); });
 const pinia = createPinia();
@@ -66,10 +76,12 @@ if (floating)
     initializeHud();
 else {
     useAppStore(pinia).initialize();
-    useOddsStore(pinia).initialize();
-    initializeModes();
+    if (!isWindows) {
+        useOddsStore(pinia).initialize();
+        initializeModes();
+    }
 }
-const unregisterShortcuts = floating ? () => {
+const unregisterShortcuts = floating || isWindows ? () => {
 } : registerShortcuts(router);
 if (import.meta.hot)
     import.meta.hot.dispose(unregisterShortcuts);

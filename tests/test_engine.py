@@ -284,7 +284,8 @@ def test_llm_request_effort_and_json_mode(db, rules):
     from jccbrain.core.settings import LLMSettings
     from jccbrain.engine.llm import LLMError
 
-    cfg = LLMSettings(enabled=True, api_key="k", model="glm-5.3", reasoning_effort="low",
+    cfg = LLMSettings(enabled=True, base_url='https://open.bigmodel.cn/api/paas/v4', api_key="k",
+                      model="glm-5.3", reasoning_effort="low",
                       reasoning_effort_augment="high")
     client, sent = _mock_llm(cfg, '{"headline":"存钱","actions":["买奥恩"],"reason":"","switch_comp":""}')
     adv = HeuristicAdvisor(db, rules)
@@ -301,11 +302,53 @@ def test_llm_request_effort_and_json_mode(db, rules):
         empty.advise(st, adv.advise(st))
 
 
+@pytest.mark.parametrize('preset,model,effort,tier,limit', [
+    ('terra', 'gpt-6.1-terra', 'none', 'fast', 32),
+    ('sol', 'gpt-6.2-sol', 'low', 'default', 256),
+])
+def test_openai_manual_connection_uses_project_env_and_reports_usage(tmp_path, monkeypatch, preset, model, effort, tier, limit):
+    import json
+
+    import httpx
+    import pytest
+
+    from jccbrain.core.settings import LLMSettings
+    from jccbrain.engine.llm import LLMClient, LLMError, api_key_for, apply_preset
+
+    monkeypatch.setenv('JCC_HOME', str(tmp_path))
+    monkeypatch.delenv('JCC_LLM_API_KEY', raising=False)
+    (tmp_path / '.env').write_text('OPENAI_API_KEY=unit-test-key\n', encoding='utf-8')
+    cfg = LLMSettings()
+    apply_preset(cfg, preset)
+    client = LLMClient(cfg)
+    assert not client.ready
+    assert api_key_for(LLMSettings(base_url='https://other.example/v1')) == ''
+
+    def complete(request):
+        assert str(request.url) == 'https://api.openai.com/v1/chat/completions'
+        assert request.headers['authorization'] == 'Bearer unit-test-key'
+        assert json.loads(request.content) == {
+            'model': model, 'reasoning_effort': effort, 'max_completion_tokens': limit, 'store': False,
+            'service_tier': tier,
+            'messages': [{'role': 'user', 'content': '只回复两个字：收到'}],
+        }
+        return httpx.Response(200, json={'choices': [{'message': {'content': '收到'}}], 'service_tier': tier,
+                                         'usage': {'prompt_tokens': 15, 'completion_tokens': 2}})
+
+    client._http.close()
+    with httpx.Client(transport=httpx.MockTransport(complete)) as client._http:
+        assert f'收到（输入 15 / 输出 2 token） · 服务档 {tier}' in client.ping()
+    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(
+            429, json={'error': {'code': 'insufficient_quota'}}))) as client._http:
+        with pytest.raises(LLMError, match='insufficient_quota'):
+            client.ping()
+
+
 def test_llm_presets():
     from jccbrain.core.settings import LLMSettings
     from jccbrain.engine.llm import PRESETS, apply_preset
 
-    assert set(PRESETS) == {"fast", "balanced", "deep"}
+    assert set(PRESETS) == {"terra", "sol", "fast", "balanced", "deep"}
     cfg = LLMSettings(api_key="k", base_url="https://x/v4", max_tokens=1000)
     apply_preset(cfg, "fast")
     assert (cfg.model, cfg.reasoning_effort, cfg.reasoning_effort_augment) == ("glm-5.3-flashx", "low", "low")

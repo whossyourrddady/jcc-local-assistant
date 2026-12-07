@@ -68,7 +68,7 @@ class RapidOCR:
     name = "rapid"
 
     def __init__(self, cache_size: int = 2048, fallback: bool = True, *,
-                 ort_threads: int | None = None, spin: bool = False):
+                 ort_threads: int | None = None, spin: bool = False, detection_workers: int = 4):
         import rapidocr_onnxruntime
         from rapidocr_onnxruntime.ch_ppocr_det import TextDetector
         from rapidocr_onnxruntime.ch_ppocr_rec import TextRecognizer
@@ -87,7 +87,7 @@ class RapidOCR:
         self.cache_size = cache_size
         self.words: deque[tuple[np.ndarray, tuple[str, float]]] = deque(maxlen=256)
         self.lock = threading.Lock()
-        self.pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="rapid-det")
+        self.pool = ThreadPoolExecutor(max_workers=detection_workers, thread_name_prefix="rapid-det")
         self.last_rec = 0          # 上次实际送去识别的行数（其余命中缓存）
         self.fallback = fallback
         self._warm_lock = threading.Lock()

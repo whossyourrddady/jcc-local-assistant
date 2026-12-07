@@ -1,14 +1,33 @@
 <script setup lang="ts">
-import { ref } from 'vue';
-import { Wrench, Tags, Crosshair, ScanEye, ShieldCheck, FolderOpen, Info } from 'lucide-vue-next';
+import { computed, ref } from 'vue';
+import { useRouter } from 'vue-router';
+import { Wrench, Tags, Crosshair, ScanEye, ShieldCheck, FolderOpen, Info, FileJson } from 'lucide-vue-next';
 import { openLabels, calibrationOpen, checkVision, checkExecutor, chooseReplay, about } from '../composables/tools';
+import { startMode } from '../composables/modes';
+import { useAppStore } from '../stores/app';
 import UPopover from './ui/UPopover.vue';
 import UButton from './ui/UButton.vue';
+import { isWindows } from '../platform';
 const open = ref(false);
-const items = [{ label: '标注单位…', icon: Tags, key: '⌘L', run: openLabels }, { label: '坐标标定…', icon: Crosshair, key: '', run: () => {
+const router = useRouter();
+const app = useAppStore();
+const items = computed(() => isWindows ? [
+    { label: '检查游戏取帧', icon: ScanEye, key: '', run: checkVision },
+    ...(!app.status?.mode ? [
+        { label: '启动并记录局势', icon: FileJson, key: '', run: async () => {
+            await router.push('/pc-assistant');
+            await startMode('assistant', { record: true });
+        } },
+        { label: '打开局势回放…', icon: FolderOpen, key: '', run: async () => {
+            await router.push('/pc-assistant');
+            await chooseReplay();
+        } },
+    ] : []),
+    { label: '关于金铲铲大脑', icon: Info, key: '', run: about },
+] : [{ label: '标注单位…', icon: Tags, key: '⌘L', run: openLabels }, { label: '坐标标定…', icon: Crosshair, key: '', run: () => {
             calibrationOpen.value = true;
-        } }, { label: '检查视觉模块', icon: ScanEye, key: '', run: checkVision }, { label: '检查操作权限', icon: ShieldCheck, key: '', run: checkExecutor }, { label: '打开回放文件…', icon: FolderOpen, key: '', run: chooseReplay }, { label: '关于金铲铲大脑', icon: Info, key: '', run: about }];
-function run(item: typeof items[number]) {
+        } }, { label: '检查视觉模块', icon: ScanEye, key: '', run: checkVision }, { label: '检查操作权限', icon: ShieldCheck, key: '', run: checkExecutor }, { label: '打开回放文件…', icon: FolderOpen, key: '', run: chooseReplay }, { label: '关于金铲铲大脑', icon: Info, key: '', run: about }]);
+function run(item: typeof items.value[number]) {
     open.value = false;
     void item.run();
 }
@@ -19,7 +38,7 @@ function run(item: typeof items[number]) {
       <UButton variant="plain" size="sm" :icon="Wrench" aria-label="工具" @click="toggle" />
     </template>
     <div class="tools-menu" role="menu">
-      <button v-for="(item,index) in items" :key="item.label" role="menuitem" :class="{separated:index===5}" @click="run(item)">
+      <button v-for="(item,index) in items" :key="item.label" role="menuitem" :class="{separated:index===items.length-1}" @click="run(item)">
         <component :is="item.icon" :size="15" />
         <span>{{ item.label }}</span>
         <kbd>{{ item.key }}</kbd>

@@ -27,6 +27,9 @@ MEMORY_SCORE, MEMORY_MARGIN = .87, .10
 
 
 class AugmentCatalog(ItemCatalog):
+    # AugmentReader uses shared glyphs as competing identities and rejects ties itself.
+    _cache_shared_art = True
+
     @classmethod
     def from_db(cls, db=None, directory=None):
         sid = season_key(getattr(db, 'season_id', 'unknown'))

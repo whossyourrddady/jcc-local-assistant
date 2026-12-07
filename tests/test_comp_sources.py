@@ -31,6 +31,7 @@ def data(result):
 def sources(db, monkeypatch, tmp_path):
     monkeypatch.setenv('JCC_HOME', str(tmp_path / 'runtime'))
     ctx = AppContext(Settings())
+    ctx.settings.data.source_official = True
     ctx.db = db
     # 已关联dataj的官网推荐：旧comp()会把它直接变成dataj对象。
     official = replace(db.comp('104'), id='official:test', source='official', name='官网野怪',

@@ -13,7 +13,7 @@ let generation = 0;
 const titles: Record<ModeKey, string> = { assistant: '辅助大脑', autoroll: '自动 D 牌', autopilot: '全自动托管' };
 let openAutoRoll: (() => void) | undefined;
 export function setAutoRollNavigation(open: () => void) { openAutoRoll = open; }
-export async function startMode(key: ModeKey, options?: AutoRollOptions) {
+export async function startMode(key: ModeKey, options?: AutoRollOptions | { record: boolean }) {
     if (key === 'autoroll' && !options) { openAutoRoll?.(); return; }
     const store = useAppStore();
     if (store.status?.stopping || store.status?.mode?.key === key || startingMode.value || stoppingMode.value || changingDryRun.value)

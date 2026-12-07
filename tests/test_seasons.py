@@ -5,7 +5,7 @@ import sqlite3
 import pytest
 
 from jccbrain.core.rules import rules_for_season
-from jccbrain.core.seasons import SEASONS, season
+from jccbrain.core.seasons import DATAJ_SEASONS, SEASONS, season
 from jccbrain.core.settings import Settings
 from jccbrain.data import official as off
 from jccbrain.data.db import SCHEMA_VERSION, GameDB
@@ -112,6 +112,51 @@ def test_seasons_follow_official():
     assert season("16_S19").dataj_set == 16 and season("Mode16_S100024").dataj_set is None
     unknown = season("Mode20_S200001")
     assert unknown.mode == "20" and unknown.season == "S200001"
+
+
+def test_fixed_sources_keep_same_patch_data_during_outage_and_hide_it_after_patch(tmp_path, monkeypatch):
+    import httpx
+
+    from jccbrain.data import intel, sync
+    from jccbrain.data.dataj import DatajError
+
+    def maomi(client, patch, augments, fetched_at):
+        augment = augments[0]
+        return [dict(source='maomi', comp_id='', stage='2-1', augment_id=augment['id'], name=augment['name'],
+                     cohort='钻石及以上', sample_count=80, avg_placement=4.5, top4_rate=0.5,
+                     first_place_rate=0.1, updated_at=fetched_at, fetched_at=fetched_at)]
+
+    def community(client, patch, fetched_at):
+        return [dict(source_id='reviewed', comp_id='104', name='攻略', author='作者', source_url='https://www.taptap.cn/',
+                     published_at=fetched_at, fetched_at=fetched_at, notes='[]')], 1
+
+    monkeypatch.setattr(intel, 'load_dataj_global', lambda *args: [])
+    monkeypatch.setattr(intel, 'load_maomi', maomi)
+    monkeypatch.setattr(sync, 'load_community', community)
+    s = season('Mode19_S20')
+    dj = FakeDataj(GAMEDATA, [COMP], version='19.1')
+    official = FakeOfficial()
+    db = GameDB(tmp_path / 'fixed.sqlite3', s.id)
+    try:
+        sync_season(db, s, official=official, dataj=dj, official_version='19.19.1', include_guides=False)
+        assert db.comp('104') and len(db.augment_stats) == len(db.tempo_profiles) == 1
+
+        def unavailable(*args):
+            raise httpx.ConnectError('连接失败')
+
+        def rank_unavailable(*args):
+            raise DatajError('连接失败')
+
+        monkeypatch.setattr(intel, 'load_maomi', unavailable)
+        monkeypatch.setattr(sync, 'load_community', unavailable)
+        monkeypatch.setattr(dj, 'comp_rank', rank_unavailable)
+        sync_season(db, s, official=official, dataj=dj, official_version='19.19.1', include_guides=False)
+        assert db.comp('104') and len(db.augment_stats) == len(db.tempo_profiles) == 1
+        sync_season(db, s, official=official, dataj=dj, official_version='19.19.2', include_guides=False)
+        assert db.game_version == '19.19.2'
+        assert db.comp('104') is None and db.augment_stats == db.tempo_profiles == []
+    finally:
+        db.close()
 
 
 def test_official_is_authoritative(tmp_path):
@@ -266,27 +311,6 @@ def test_settings_legacy_set_id(tmp_path):
     assert Settings.load(p).data.season_id == "18_S19"      # 星神已下架，回到默认赛季
 
 
-def test_official_season_tabs_parse(monkeypatch):
-    text = """
-    season_tabs: [
-      /** 说明 */
-      {set_id: "Mode11", mode: "11", season: "S100030", version: "", id: "Mode11_S100030", name: "画之灵", set_name: "画之灵"},
-      {set_id: "Mode16S100024", mode: "16", season: "S100024", version: "", id: "Mode16_S100024", name: "英雄联盟传奇\\n恭喜发财"},
-      {set_id: "18", mode: "18", season: "S19", version: "", id: "18_S19", name: "自然之力", set_name: "自然之力"},
-      // {set_id: "17", mode: "17", season: "S18", version: "", id: "17_S18", name: "星神"},
-    ],
-    lineup_url:{ '18_S19':`https://x/m19/${channel}/18/lineup_detail_total.json`, },
-    var channel = '11';
-    """
-    c = off.OfficialClient()
-    monkeypatch.setattr(c, "_get_text", lambda url, fresh=False: text)
-    tabs = c.season_tabs()
-    assert [s.id for s in tabs] == ["Mode11_S100030", "Mode16_S100024", "18_S19"]
-    assert tabs[1].name == "英雄联盟传奇·恭喜发财" and tabs[2].dataj_set == 18
-    assert c.lineup_url({"mode": "18", "season": "S19"}, "18_S19") == "https://x/m19/11/18/lineup_detail_total.json"
-    c.close()
-
-
 def test_context_switch_season(tmp_path, monkeypatch):
     monkeypatch.setenv("JCC_HOME", str(tmp_path))
     from jccbrain.context import AppContext
@@ -333,26 +357,33 @@ def test_official_lineups_become_comps(tmp_path):
 def test_sync_all_seasons(tmp_path, monkeypatch):
     monkeypatch.setenv("JCC_HOME", str(tmp_path))
     import jccbrain.data.dataj as dataj_mod
-    import jccbrain.data.official as off_mod
     from jccbrain.context import AppContext
 
-    monkeypatch.setattr(off_mod, "OfficialClient", lambda *a, **k: FakeOfficial())
-
     class Dj(FakeDataj):
-        def __init__(self, *a, **k):
-            super().__init__(GAMEDATA, [COMP])
+        def __init__(self, base_url, set_id, interval):
+            version = "19.1" if set_id == 19 else "18.4"
+            data = GAMEDATA if set_id != 19 else {**GAMEDATA, "hero": [
+                {**row, "version": "19.19.1"} for row in GAMEDATA["hero"]
+            ]}
+            super().__init__(data, [COMP], version)
+
 
         def close(self):
             pass
 
     monkeypatch.setattr(dataj_mod, "DatajClient", Dj)
+    monkeypatch.setattr('jccbrain.data.intel.load_dataj_global', lambda *args: [])
+    monkeypatch.setattr('jccbrain.data.intel.load_maomi', lambda *args: [])
+    monkeypatch.setattr('jccbrain.data.sync.load_community', lambda *args: ([], 0))
+    monkeypatch.setattr(GameDB, 'intel_due', lambda *args: False)
     ctx = AppContext(Settings())
-    assert {sid for sid, _, _ in ctx.seasons_needing_sync()} == {s.id for s in SEASONS}
+    assert {sid for sid, _, _ in ctx.seasons_needing_sync()} == {s.id for s in DATAJ_SEASONS}
     done = ctx.sync_all_seasons(details=False)
-    assert set(done) == {s.id for s in SEASONS}
+    assert set(done) == {s.id for s in DATAJ_SEASONS}
     assert ctx.db.season_id == "18_S19"                     # 同步完回到当前赛季
     synced = ctx.db.synced_seasons()
-    assert synced["Mode11_S100030"]["stats_version"] is None   # dataj 没有这个赛季
+    assert "Mode11_S100030" not in synced
+    assert all(row["data_source"] == "dataj" for row in synced.values())
     assert synced["18_S19"]["stats_version"] == "18.4"
     assert ctx.seasons_needing_sync() == []                  # 都是最新的
     assert ctx.sync_all_seasons() == []

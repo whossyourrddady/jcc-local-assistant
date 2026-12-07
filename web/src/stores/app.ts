@@ -4,11 +4,13 @@ import { bus } from '../bridge/events';
 import { currentBuyState, currentFullAdvice } from '../composables/buyProjection';
 import { toast } from '../composables/toast';
 import { call, cancelWaiting } from '../bridge/api';
-import type { Status, GameState, Advice, LogEntry, StoredLog } from '../types';
+import type { Status, GameState, Advice, LogEntry, StoredLog, PcChatState } from '../types';
+import { isWindows } from '../platform';
 export const useAppStore = defineStore('app', () => {
     const status = shallowRef<Status | null>(null);
     const state = shallowRef<GameState | null>(null);
     const advice = shallowRef<Advice | null>(null);
+    const pcChat = shallowRef<PcChatState | null>(null);
     const syncMessage = ref('');
     const connected = ref(false);
     const startupPhase = ref<'loading' | 'retrying' | 'failed' | 'ready'>('loading');
@@ -31,9 +33,10 @@ export const useAppStore = defineStore('app', () => {
         clearStartupTimers();
     }
     function acceptStatus(next: Status) {
-        if (status.value && status.value.season.id !== next.season.id) {
+        if (status.value && (status.value.season.id !== next.season.id || (isWindows && status.value.mode && !next.mode))) {
             state.value = null;
             advice.value = null;
+            pcChat.value = null;
         }
         if (next.assistant_selection && advice.value?.selection?.revision
             && next.assistant_selection.revision !== advice.value.selection.revision) advice.value = null;
@@ -135,6 +138,7 @@ export const useAppStore = defineStore('app', () => {
                 && next.selection.revision !== status.value.assistant_selection.revision) return;
             if (currentFullAdvice(next, advice.value)) advice.value = next;
         });
+        listen('pc_chat', payload => { pcChat.value = payload as PcChatState; });
         listen('log', payload => {
             for (const entry of payload as LogEntry[]) {
                 ring[(head + length) % capacity] = { ...entry, id: ++sequence };
@@ -166,5 +170,5 @@ export const useAppStore = defineStore('app', () => {
         length = 0;
         revision.value++;
     }
-    return { status, state, advice, logs, syncMessage, connected, startupPhase, startupSlow, initialize, retryStartup, dispose, clearLogs };
+    return { status, state, advice, pcChat, logs, syncMessage, connected, startupPhase, startupSlow, initialize, retryStartup, dispose, clearLogs };
 });

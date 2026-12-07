@@ -18,6 +18,8 @@ def var_dir() -> Path:
     """数据库、日志、用户设置的存放目录。可用环境变量 JCC_HOME 覆盖。"""
     if env := os.environ.get("JCC_HOME"):
         p = Path(env)
+    elif _frozen() and sys.platform == 'win32':
+        p = Path(sys.executable).resolve().parent / 'var'
     elif _frozen():
         p = Path.home() / "Library" / "Application Support" / "金铲铲大脑"
     else:

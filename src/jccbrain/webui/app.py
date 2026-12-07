@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 import threading
 from pathlib import Path
 from time import perf_counter
@@ -10,6 +11,7 @@ from time import perf_counter
 import webview
 
 from jccbrain.context import AppContext
+from jccbrain.modes.pc_assistant import PcAssistantMode
 from jccbrain.webui.api import Api
 from jccbrain.webui.events import EventBus, WebLogHandler
 from jccbrain.webui.hud import HudController
@@ -33,8 +35,14 @@ def run_webui() -> int:
     timeline('AppContext 创建完成')
     bus = EventBus()
     base_url = 'http://localhost:5173' if dev else str(index)
-    hud = HudController(ctx, bus, base_url)
-    api = Api(ctx, bus, hud=hud)
+    ctx.settings.data.source_official = ctx.settings.data.source_ingame = False
+    ctx.settings.data.source_dataj = True
+    if sys.platform == 'win32':
+        from jccbrain.webui.win_hud import WinHud
+
+        api = Api(ctx, bus, hud=WinHud(ctx.locator), mode_types=(PcAssistantMode,))
+    else:
+        api = Api(ctx, bus, hud=HudController(ctx, bus, base_url))
     handler = WebLogHandler(bus)
     logging.getLogger().addHandler(handler)
     closed = threading.Event()
@@ -42,16 +50,20 @@ def run_webui() -> int:
     load_lock = threading.Lock()
     timer = None
     startup = None
+    companion = None
 
     def auto_sync():
         if not closed.is_set() and ctx.settings.data.auto_sync:
             timeline('auto_sync 开始', logging.INFO)
-            log.info('后台检查各赛季数据是否需要更新…')
-            result = api.sync(True, all_seasons=True)
-            if result.get('ok') and result.get('data', {}).get('started'):
-                worker = api._sync_thread
-                if worker is not None:
-                    worker.join()
+            all_seasons = sys.platform != 'win32'
+            if all_seasons or ctx.seasons_needing_sync(current_only=True):
+                result = api.sync(True, all_seasons=all_seasons)
+                if result.get('ok') and result.get('data', {}).get('started'):
+                    worker = api._sync_thread
+                    if worker is not None:
+                        worker.join()
+            else:
+                timeline('当前赛季数据已是最新', logging.INFO)
             timeline('auto_sync 结束', logging.INFO)
 
     def loaded():
@@ -82,6 +94,8 @@ def run_webui() -> int:
             if startup is not None:
                 startup.close()
             bus.detach('main')
+            if companion is not None:
+                companion.close()
             with load_lock:
                 if timer is not None:
                     timer.cancel()
@@ -101,6 +115,11 @@ def run_webui() -> int:
         )
         timeline('窗口创建完成', logging.INFO)
         api.set_window(window)
+        if sys.platform == 'win32':
+            from jccbrain.webui.win_companion import WinCompanion
+
+            companion = WinCompanion(ctx.locator, bus, base_url, api, lambda: api._runner.running)
+            api._companion = companion
         startup = MainWindowStartup(window)
         window.events.loaded += loaded
         window.events.shown += startup.shown

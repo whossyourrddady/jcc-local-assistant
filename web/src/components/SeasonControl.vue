@@ -4,25 +4,16 @@ import { Check, ChevronDown, RefreshCw, Database } from 'lucide-vue-next';
 import { useAppStore } from '../stores/app';
 import { call } from '../bridge/api';
 import { confirm } from '../composables/confirm';
-import { toast } from '../composables/toast';
 import { statsOpen } from '../composables/tools';
-import type { CompSource, SourceFlags, SeasonOption } from '../types';
+import type { SeasonOption } from '../types';
 import UPopover from './ui/UPopover.vue';
 import UButton from './ui/UButton.vue';
-import USwitch from './ui/USwitch.vue';
 import USpinner from './ui/USpinner.vue';
+import { isWindows } from '../platform';
 const app = useAppStore();
-const open = ref(false), loading = ref(false), switching = ref(false), sourceBusy = ref(false), starting = ref(false);
+const open = ref(false), loading = ref(false), switching = ref(false), starting = ref(false);
 const seasons = shallowRef<SeasonOption[]>([]);
-const official = ref(true), ingame = ref(true), dataj = ref(true);
-const hasIngame = computed(() => seasons.value.find(season => season.id === app.status?.season.id)?.has_ingame);
-watch(() => app.status?.sources, flags => {
-    if (flags) {
-        official.value = flags.official;
-        ingame.value = flags.ingame;
-        dataj.value = flags.dataj;
-    }
-}, { immediate: true });
+const currentSeason = computed(() => seasons.value.find(season => season.current));
 let ticket = 0;
 async function load() {
     const current = ++ticket;
@@ -44,7 +35,6 @@ watch(open, value => {
     if (value)
         void load();
 });
-// 来源由 status 推送更新；不因每次来源切换重读目录而短暂禁用下一项开关。
 watch(() => app.status?.syncing, (syncing, previous) => {
     if (previous && !syncing && open.value)
         void load();
@@ -70,22 +60,6 @@ async function switchSeason(season: SeasonOption) {
     }
     finally {
         switching.value = false;
-    }
-}
-async function source(which: CompSource, on: boolean) {
-    sourceBusy.value = true;
-    try {
-        const value = await call<SourceFlags & { message: string }>('set_source', which, on);
-        official.value = value.official;
-        ingame.value = value.ingame;
-        dataj.value = value.dataj;
-        if (value.message)
-            toast.warning(value.message);
-    }
-    catch { /* call reports */
-    }
-    finally {
-        sourceBusy.value = false;
     }
 }
 async function sync(details: boolean, all = false) {
@@ -121,7 +95,8 @@ function stats() {
         <USpinner />
         读取中…
       </div>
-      <div class="season-options">
+      <p v-if="currentSeason" class="source-help">版本 {{ currentSeason.game_version || '未同步' }} · DataJ 主源</p>
+      <div v-if="!isWindows" class="season-options">
         <button v-for="season in seasons" :key="season.id" :disabled="switching||app.status?.syncing" :data-season="season.id" class="season-option" :class="{active:season.id===app.status?.season.id}" @click="switchSeason(season)">
           <Check v-if="season.id===app.status?.season.id" :size="14" />
           <span v-else class="check-space" />
@@ -131,26 +106,10 @@ function stats() {
           </span>
         </button>
       </div>
-      <div class="season-sources">
-        <label>
-          <span>官网推荐</span>
-          <USwitch :model-value="official" :disabled="sourceBusy||loading" label="官网推荐" @update:model-value="source('official',$event)" />
-        </label>
-        <label>
-          <span>微社区</span>
-          <USwitch :model-value="ingame" :disabled="sourceBusy||loading" label="微社区" @update:model-value="source('ingame',$event)" />
-        </label>
-        <label>
-          <span>dataj.cc（阵容统计）</span>
-          <USwitch :model-value="dataj" :disabled="sourceBusy||loading" label="dataj.cc（阵容统计）" @update:model-value="source('dataj',$event)" />
-        </label>
-      </div>
-      <p class="source-help">开关立即影响阵容浏览与推荐。官网与微社区共享基础资料同步。</p>
-      <p v-if="hasIngame===false" class="source-help source-unsupported" role="status">当前赛季暂不支持微社区阵容，微社区仅支持自然之力。</p>
       <div class="sync-buttons">
         <UButton :icon="RefreshCw" :disabled="starting||app.status?.syncing" @click="sync(true)">同步最新数据</UButton>
         <UButton :disabled="starting||app.status?.syncing" @click="sync(true,true)">同步全部赛季</UButton>
-        <UButton :disabled="starting||app.status?.syncing" @click="sync(false)">快速同步（仅排行）</UButton>
+        <UButton v-if="!isWindows" :disabled="starting||app.status?.syncing" @click="sync(false)">快速同步（仅排行）</UButton>
       </div>
       <p v-if="app.status?.syncing" class="sync-progress">
         <USpinner :size="12" />
@@ -200,20 +159,6 @@ h2 {
   width: 14px;
   flex-shrink: 0;
 }
-.season-sources {
-  border-top: 1px solid var(--separator);
-  border-bottom: 1px solid var(--separator);
-  margin: var(--space-2) 0;
-  padding: var(--space-2) 0;
-}
-.season-sources label {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
-  padding: var(--space-2);
-  font-size: var(--font-sm);
-}
 .sync-buttons {
   display: flex;
   flex-direction: column;
@@ -234,7 +179,6 @@ h2 {
   line-height: 1.6;
   margin: var(--space-2);
 }
-.source-unsupported { color: var(--orange-text); }
 @media (max-width:1120px) {
   .season-button {
     max-width: 90px;

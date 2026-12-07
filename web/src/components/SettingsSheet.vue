@@ -8,6 +8,7 @@ import { confirm } from '../composables/confirm';
 import { toast } from '../composables/toast';
 import { useTheme, type Theme } from '../composables/theme';
 import type { SettingsSection, SettingsValues, SettingValue, SelectOption } from '../types';
+import { isWindows } from '../platform';
 import USheet from './ui/USheet.vue';
 import USwitch from './ui/USwitch.vue';
 import UNumberField from './ui/UNumberField.vue';
@@ -21,9 +22,16 @@ const sections = shallowRef<SettingsSection[]>([]);
 const values = ref<SettingsValues>({});
 const baseline = shallowRef<SettingsValues>({});
 const loading = ref(false), saving = ref(false), testing = ref(false), closing = ref(false);
+const checkingModels = ref(false);
+const availableModels = shallowRef<string[]>([]);
 const reveal = ref(false);
 const theme = useTheme();
 const themes = [{ value: 'system', label: '跟随系统' }, { value: 'light', label: '浅色' }, { value: 'dark', label: '深色' }];
+const windowsFields: Record<string, string[]> = {
+    data: ['auto_sync'],
+    llm: ['base_url', 'model', 'service_tier', 'reasoning_effort', 'timeout_s', 'max_tokens',
+        'manual_budget_usd', 'auto_scout_budget_usd', 'auto_strategy_budget_usd', 'manual_input_rate', 'manual_output_rate'],
+};
 const current = computed(() => sections.value.find(section => section.key === settingsSection.value));
 const changes = computed(() => {
     const result: SettingsValues = {};
@@ -36,9 +44,7 @@ const changes = computed(() => {
     return result;
 });
 const dirty = computed(() => Object.keys(changes.value).length > 0);
-const sourceOnly = computed(() => Object.keys(changes.value).length === 1 && !!changes.value.data
-    && Object.keys(changes.value.data).every(key => ['source_official', 'source_ingame', 'source_dataj'].includes(key)));
-const requiresStop = computed(() => !!app.status?.mode && !sourceOnly.value);
+const requiresStop = computed(() => !!app.status?.mode);
 let generation = 0;
 watch(settingsOpen, async (open) => {
     const ticket = ++generation;
@@ -46,6 +52,7 @@ watch(settingsOpen, async (open) => {
         return;
     loading.value = true;
     reveal.value = false;
+    availableModels.value = [];
     sections.value = [];
     values.value = {};
     baseline.value = {};
@@ -53,8 +60,12 @@ watch(settingsOpen, async (open) => {
         const schema = await call<SettingsSection[]>('settings_schema');
         if (ticket !== generation)
             return;
-        sections.value = schema;
-        const data = Object.fromEntries(schema.map(section => [section.key, Object.fromEntries(section.fields.map(field => [field.key, field.value]))]));
+        sections.value = isWindows ? schema.filter(section => section.key in windowsFields).map(section => ({
+            ...section,
+            note: section.key === 'llm' ? '手动问答独立记账。自动侦察分析和仲裁需设置对应预算，并在顶部 AI 菜单开启。预算为 0 时停用对应的自动调用。' : section.note,
+            fields: section.fields.filter(field => windowsFields[section.key]!.includes(field.key)),
+        })) : schema;
+        const data = Object.fromEntries(sections.value.map(section => [section.key, Object.fromEntries(section.fields.map(field => [field.key, field.value]))]));
         baseline.value = data;
         values.value = JSON.parse(JSON.stringify(data)) as SettingsValues;
     }
@@ -117,6 +128,15 @@ async function testConnection() {
         testing.value = false;
     }
 }
+async function listModels() {
+    checkingModels.value = true;
+    try {
+        availableModels.value = await call<string[]>('llm_models', JSON.parse(JSON.stringify(values.value)));
+        toast.success('可用模型已加载到模型输入框');
+    }
+    catch { /* call presents the error */ }
+    finally { checkingModels.value = false; }
+}
 </script>
 <template>
   <USheet :model-value="settingsOpen" title="通用设置" :width="760" :height="560" flush @update:model-value="requestClose">
@@ -149,6 +169,9 @@ async function testConnection() {
                 <UNumberField v-else-if="field.type==='int'||field.type==='float'" :model-value="Number(values[current.key]?.[field.key])" :step="field.type==='float' ? 0.1 : 1" :label="field.label" @update:model-value="set(current.key,field.key,$event)" />
                 <USelect v-else-if="field.type==='choice'" :model-value="String(values[current.key]?.[field.key] ?? '')" :options="(field.choices ?? []).filter((value): value is string => typeof value==='string').map(value=>({value,label:value || '默认'}))" :label="field.label" @update:model-value="set(current.key,field.key,$event)" />
                 <UCombobox v-else-if="field.type==='comp'" :model-value="String(values[current.key]?.[field.key] ?? '')" :options="(field.choices ?? []).filter((value): value is SelectOption => typeof value!=='string')" :label="field.label" :disabled="saving" @update:model-value="set(current.key,field.key,$event)" />
+                <input v-else-if="current.key==='llm' && field.key==='model'" id="setting-llm-model" class="control settings-text"
+                       :value="values.llm?.model" list="available-pc-models" aria-label="模型"
+                       autocomplete="off" spellcheck="false" @input="set('llm','model',($event.target as HTMLInputElement).value)" />
                 <template v-else>
                   <input :id="`setting-${current.key}-${field.key}`" class="control settings-text" :type="field.type==='secret'&&!reveal ? 'password' : 'text'" :value="values[current.key]?.[field.key]" :aria-label="field.label" autocomplete="off" spellcheck="false" @input="set(current.key,field.key,($event.target as HTMLInputElement).value)" />
                   <UButton v-if="field.type==='secret'" variant="plain" size="sm" :icon="reveal ? EyeOff : Eye" :aria-label="reveal ? '隐藏 API Key' : '显示 API Key'" @click="reveal=!reveal" />
@@ -158,7 +181,11 @@ async function testConnection() {
             </div>
           </fieldset>
           <p v-if="current.note" class="settings-note">{{ current.note }}</p>
-          <UButton v-if="current.key==='llm'" :icon="Plug" :loading="testing" :disabled="saving" @click="testConnection">测试连接</UButton>
+          <template v-if="current.key==='llm'">
+            <datalist id="available-pc-models"><option v-for="model in availableModels" :key="model" :value="model" /></datalist>
+            <UButton :icon="Plug" :loading="testing" :disabled="saving" @click="testConnection">测试连接</UButton>
+            <UButton v-if="isWindows" :loading="checkingModels" :disabled="saving" @click="listModels">检测可用模型</UButton>
+          </template>
         </template>
       </div>
     </div>

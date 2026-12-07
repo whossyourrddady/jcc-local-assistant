@@ -28,6 +28,14 @@ def parse_stage(s: str) -> tuple[int, int]:
 
 
 @dataclass(frozen=True)
+class EarlyIncome:
+    base_gold: int
+    win_gold: int
+    pve_streak_bonus: bool
+    hp_gold_weight: float
+
+
+@dataclass(frozen=True)
 class SetRules:
     set_id: int
     pool_size: dict[int, int]             # 费用 → 每张卡全场多少张
@@ -50,11 +58,21 @@ class SetRules:
     borrowed_from_season: str | None = None
     sources: dict = field(default_factory=dict)
     note: str = ""
+    patch: str = ""
+    unit_unlocks: bool = False
+    early_income: EarlyIncome | None = None
+    augment_strategy: dict = field(default_factory=dict)
+    stage_damage_fallback: dict[int, tuple[int, int]] = field(default_factory=dict)
+    reference_pool_size: dict[int, int] = field(default_factory=dict)
 
     @property
     def borrowed(self) -> bool:
         """是否沿用了别的赛季的规则表。"""
         return self.borrowed_from is not None
+
+    @property
+    def pool_odds_available(self) -> bool:
+        return bool(self.pool_size) and not self.unit_unlocks
 
     @classmethod
     def from_json(cls, d: dict) -> "SetRules":
@@ -77,6 +95,12 @@ class SetRules:
             fast8_levels=dict(d.get("fast8_levels", {})),
             season_id=d.get("season_id", DEFAULT_SEASON_ID),
             sources=dict(d.get("sources", {})), note=d.get("note", ""),
+            patch=d.get("patch", ""), unit_unlocks=d.get("unit_unlocks", False),
+            early_income=EarlyIncome(**d['early_income']) if 'early_income' in d else None,
+            augment_strategy=d.get('augment_strategy', {}),
+            stage_damage_fallback={int(stage): (int(low), int(high))
+                                   for stage, (low, high) in d.get('stage_damage_fallback', {}).items()},
+            reference_pool_size={int(tier): int(size) for tier, size in d.get('reference_pool_size', {}).items()},
         )
 
     # ---- 查询 ----
@@ -149,6 +173,10 @@ def load_rules(set_id: int | str = DEFAULT_SEASON_ID) -> SetRules:
 DEFAULT_RULES_SET = DEFAULT_SEASON_ID
 
 
-def rules_for_season(s: Season) -> SetRules:
+def rules_for_season(s: Season, patch: str | None = None) -> SetRules:
     """赛季对应的规则表；没有自己的规则表时沿用默认的（S18），borrowed 为真。"""
-    return load_rules(s.rules_set or s.id)
+    rules = load_rules(s.rules_set or s.id)
+    if patch and rules.patch and patch != rules.patch:
+        return replace(rules, level_odds={}, xp_to_next={}, early_income=None,
+                       note=f'当前补丁 {patch}，使用对局内显示的经验与商店档位。')
+    return rules

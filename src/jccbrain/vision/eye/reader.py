@@ -19,6 +19,7 @@ from jccbrain.vision.eye.digits import read_digits, read_dim_white_cells
 from jccbrain.vision.eye.image import Region, changed, cost_from_color, crop, enhance, hsv, load_regions, mean_rgb, thumb
 from jccbrain.vision.eye.ocr import Line, VisionOCR
 from jccbrain.vision.eye.phase import StagebarReader, detect_reconnect, detect_scene
+from jccbrain.vision.eye.player_panel import player_rows
 from jccbrain.vision.eye.population import read_population
 from jccbrain.vision.eye.shop import upgrade_region, upgrade_stars
 from jccbrain.vision.eye.text import Dictionary, edit_distance, find_words, has_words, ints, is_cjk, is_word_char, norm_digits
@@ -27,7 +28,6 @@ from jccbrain.vision.eye.units import UnitTracker
 log = logging.getLogger(__name__)
 
 NUMERIC_CHARS = set("0123456789/-%")
-HP_LINE = re.compile(r"[^\w\u4e00-\u9fff]*[A-Za-z]?[^\w\u4e00-\u9fff]*(\d{1,4})[^\w\u4e00-\u9fff]*")
 PLACE_CN = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8}
 _pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ocr-batch")
 
@@ -609,41 +609,17 @@ class GameReader:
         return name
 
     def _parse_players(self, ls: list[Line]) -> tuple[str | None, list[dict] | None]:
-        """名字在上、血量在下；只有血量没有名字的是自己。战斗中可能被伤害面板盖住。"""
-        if not ls:
-            return None, None
-        if any("伤害" in l.text for l in ls):
-            return "damage", None
-        # 名字、血量的行高都差不多；矮一截的是血量左边的小图标（✓ ✗ •••）被认成了「0」之类
-        med = sorted(l.h for l in ls)[len(ls) // 2]
-        ls = [l for l in ls if l.h >= 0.6 * med]
-        used: set[int] = set()
+        panel, rows = player_rows(ls)
         players = []
-        for i, l in enumerate(ls):
-            # 血量行：纯数字，允许前面带一个图标杂字（OCR 常读成「v100」「X 69」「%100」）
-            m = HP_LINE.fullmatch(norm_digits(l.text).strip())
-            if not m:
-                continue
-            digits = m.group(1)
-            hp = int(digits)
-            if hp > 100:                     # 前面的 ✓ 被认成数字：「599」「5100」
-                hp = 100 if digits.endswith("100") else int(digits[-2:])
-            p: dict = {"hp": hp}
-            cands = [(j, n) for j, n in enumerate(ls) if j not in used and j != i and has_words(n.text)
-                     and not HP_LINE.fullmatch(norm_digits(n.text).strip())
-                     and n.mid_y < l.mid_y and l.mid_y - n.mid_y < 0.08]
-            if cands:
-                j, n = max(cands, key=lambda c: c[1].mid_y)
-                used.add(j)
-                p["name"] = self._canonical_name(n.text)
-            else:
-                p["self"] = True
+        for p, center in rows:
+            if 'name' in p:
+                p['name'] = self._canonical_name(p['name'])
             if region := self.regions.get('players'):
                 from jccbrain.vision.eye.scout import PLAYER_STEP, PLAYER_Y0
                 # 27帧头像中心核对图：固定8行，不按OCR剩下的行号编号；
                 # HP行比头像中心低约.016H，单行漏读不挤压后续slot。
-                slot = round((region.y + l.mid_y*region.h - .016 - PLAYER_Y0) / PLAYER_STEP)
+                slot = round((region.y + center*region.h - .016 - PLAYER_Y0) / PLAYER_STEP)
                 p['slot'] = slot if 0 <= slot <= 7 else None
                 p['y'] = round(PLAYER_Y0 + slot*PLAYER_STEP, 4) if 0 <= slot <= 7 else None
             players.append(p)
-        return "players", players
+        return panel, players if panel == 'players' else None

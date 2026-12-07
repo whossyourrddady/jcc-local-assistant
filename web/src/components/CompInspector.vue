@@ -8,9 +8,12 @@ import { toast } from '../composables/toast';
 import UBadge from './ui/UBadge.vue';
 import UButton from './ui/UButton.vue';
 import UTable from './ui/UTable.vue';
+import USheet from './ui/USheet.vue';
 import CompBoard from './CompBoard.vue';
 import CompTraits from './CompTraits.vue';
 import CompItem from './CompItem.vue';
+import { isWindows } from '../platform';
+import { call } from '../bridge/api';
 const props=defineProps<{ comp: CompDetail; locked: boolean; defaultLocked: boolean; locking: boolean; watched: boolean; watching: boolean; watchFull: boolean }>();
 defineEmits<{lock:[];unlock:[];defaultLock:[];defaultUnlock:[];watch:[]}>();
 const root=ref<HTMLElement>();
@@ -18,13 +21,23 @@ const unitDetail=ref<HTMLElement>();
 const detailId=useId();
 let returnTarget:HTMLElement|undefined;
 const copying=ref(false), phase=ref(''), selected=ref<string|null>(null);
+const cardSrc=ref(''), loadingCard=ref(false), augmentRound=ref('2-1');
 const failed=ref<Record<string,boolean>>({});
 const visual=computed(()=>props.comp.visualization);
 const stage=computed(()=>visual.value.stages.find(s=>s.id===phase.value) ?? visual.value.stages[0]!);
+const fixedStages=computed(()=>visual.value.stages.filter(s=>s.origin!=='dataj'));
+const populations=computed(()=>[...new Set(visual.value.stages.filter(s=>s.origin==='dataj').map(s=>s.population!))]);
+const variants=computed(()=>stage.value.origin==='dataj' ? visual.value.stages.filter(s=>s.origin==='dataj'&&s.population===stage.value.population) : []);
+const roundAugments=computed(()=> (props.comp.dataj_round_augments ?? []).filter(row=>row.stage===augmentRound.value)
+    .sort((a,b)=> Number(b.sample_count>=50)-Number(a.sample_count>=50) || a.avg_placement-b.avg_placement || b.sample_count-a.sample_count)
+    .map((row,index)=> ({...row,key:`${row.name}#${index}`,top4_rate:100*row.top4_rate,first_place_rate:100*row.first_place_rate})));
+const roundColumns:TableColumn[]=[{key:'name',title:'强化',width:'36%',wrap:true},
+    {key:'sample_count',title:'样本',align:'right',format:count},{key:'avg_placement',title:'均名',align:'right',format:decimal},
+    {key:'top4_rate',title:'前四',align:'right',format:rate},{key:'first_place_rate',title:'登顶',align:'right',format:rate}];
 const focused=computed(()=>stage.value.units.find(unit=>unit.key===selected.value));
 const focusHero=computed(()=>focused.value ? visual.value.heroes[focused.value.name] : undefined);
 const units=computed(()=>[...stage.value.units].sort((a,b)=>['主C','副C','核心',''].indexOf(a.role)-['主C','副C','核心',''].indexOf(b.role)));
-watch(()=>props.comp,()=>{ phase.value=visual.value.stages[0]?.id ?? ''; selected.value=null; returnTarget=undefined; failed.value={}; },{immediate:true});
+watch(()=>props.comp,()=>{ phase.value=visual.value.stages[0]?.id ?? ''; selected.value=null; returnTarget=undefined; failed.value={}; cardSrc.value=''; augmentRound.value='2-1'; },{immediate:true});
 watch(()=>props.comp.id,()=>{ const panel=root.value?.closest('.split-inspector');if(panel)panel.scrollTop=0; },{flush:'post'});
 watch(phase,()=>{selected.value=null;returnTarget=undefined;});
 watch(visual,value=>requestIcons([...Object.keys(value.heroes).map(n=>`hero:${n}`),...Object.keys(value.items).map(n=>`item:${n}`)]),{immediate:true});
@@ -35,6 +48,16 @@ const popularity=computed(()=>[{label:'使用',value:props.comp.guide?.use_count
 const statDate=computed(()=>props.comp.guide?.stat_date?.replace(/^(\d{4})(\d{2})(\d{2})$/,'$1-$2-$3') ?? '未知');
 function portrait(name:string){return failed.value[name] ? undefined : iconImages.value[`hero:${name}`] || undefined;}
 function position(unit:typeof stage.value.units[number]){return unit.position ? `${unit.position[0]} 行 ${unit.position[1]} 列` : unit.position_note;}
+function choosePopulation(population:number){
+  phase.value=visual.value.stages.find(s=>s.origin==='dataj'&&s.population===population)!.id;
+}
+async function openCard(){
+  const id=props.comp.id;
+  loadingCard.value=true;
+  try{ const src=await call<string>('dataj_card',id); if(props.comp.id===id)cardSrc.value=src; }
+  catch{ /* The bridge shows the error. */ }
+  finally{loadingCard.value=false;}
+}
 function revealUnitElement(element:HTMLElement, alignStart=false){
   const panel=root.value?.closest<HTMLElement>('.split-inspector');
   if(!panel?.contains(element))return;
@@ -71,18 +94,43 @@ function delta(value:unknown){return typeof value==='number' ? `${value>=0 ? '+'
   <article ref="root" class="inspector-content comp-inspector" :data-comp-id="comp.id">
     <div class="inspector-heading"><UBadge :tone="tierTone(comp.tier)">{{ comp.tier || '—' }}</UBadge><h1>{{ comp.name }}</h1></div>
     <div class="inspector-chips"><UBadge>{{ comp.source_label }}</UBadge><UBadge>{{ comp.style_label }}</UBadge><span class="inspector-muted">版本 {{ comp.game_version || '未提供' }}</span></div>
-    <div class="inspector-actions">
-      <UButton variant="primary" :icon="Lock" :loading="locking" @click="locked ? $emit('unlock') : $emit('lock')">{{ locked ? '解除本局锁定' : '本局锁定' }}</UButton>
-      <UButton :disabled="locking" @click="defaultLocked ? $emit('defaultUnlock') : $emit('defaultLock')">{{ defaultLocked ? '取消默认锁定' : '设为默认锁定' }}</UButton>
-      <UButton :loading="watching" :disabled="!watched&&watchFull" @click="$emit('watch')">{{ watched ? '取消关注' : '加入本局关注' }}</UButton>
+    <div v-if="!isWindows || comp.game_code || comp.source==='dataj'" class="inspector-actions">
+      <template v-if="!isWindows">
+        <UButton variant="primary" :icon="Lock" :loading="locking" @click="locked ? $emit('unlock') : $emit('lock')">{{ locked ? '解除本局锁定' : '本局锁定' }}</UButton>
+        <UButton :disabled="locking" @click="defaultLocked ? $emit('defaultUnlock') : $emit('defaultLock')">{{ defaultLocked ? '取消默认锁定' : '设为默认锁定' }}</UButton>
+        <UButton :loading="watching" :disabled="!watched&&watchFull" @click="$emit('watch')">{{ watched ? '取消关注' : '加入本局关注' }}</UButton>
+      </template>
       <UButton v-if="comp.game_code" :icon="Copy" :loading="copying" @click="copyCode">复制阵容码</UButton>
+      <UButton v-if="comp.dataj_card" :loading="loadingCard" @click="openCard">一图流</UButton>
+      <a v-if="comp.source==='dataj'" :href="`https://www.dataj.cc/comp/${comp.id}`" target="_blank" rel="noreferrer">DataJ 原站</a>
     </div>
     <div v-if="comp.source==='dataj'" class="comp-metrics"><div v-for="metric in metrics" :key="metric.label"><span>{{ metric.label }}</span><strong>{{ metric.value }}</strong></div></div>
     <p v-else class="official-note inspector-muted">{{ comp.source_label }}攻略 · 暂无胜率统计</p>
 
+    <section v-if="comp.tempo_profiles?.length">
+      <h2>玩家运营攻略</h2>
+      <article v-for="profile in comp.tempo_profiles" :key="profile.source_id" class="guide-group">
+        <p v-for="(note, step) in profile.notes" :key="step" class="inspector-prose"><strong>{{ step }}</strong> · {{ note }}</p>
+        <a :href="profile.source_url" target="_blank" rel="noreferrer">TapTap 原帖 · {{ profile.author }}</a>
+      </article>
+    </section>
+
     <section class="formation-section">
-      <div class="section-heading"><h2>阵容站位</h2><span class="inspector-muted">静态攻略 · 目标配置</span></div>
-      <div v-if="visual.stages.length>1" class="stage-options" role="group" aria-label="攻略阶段"><button v-for="option in visual.stages" :key="option.id" type="button" :data-stage-option="option.id" :aria-pressed="stage.id===option.id" @click="phase=option.id">{{ option.label }}</button></div>
+      <div class="section-heading"><h2>阵容站位</h2><span class="inspector-muted">{{ stage.build ? 'DataJ 实战变阵' : '攻略配置' }}</span></div>
+      <div v-if="visual.stages.length>1" class="stage-options" role="group" aria-label="站位阶段">
+        <button v-for="option in fixedStages" :key="option.id" type="button" :data-stage-option="option.id" :aria-pressed="stage.id===option.id" @click="phase=option.id">{{ option.label }}</button>
+        <button v-for="people in populations" :key="people" type="button" :aria-pressed="stage.origin==='dataj'&&stage.population===people" @click="choosePopulation(people)">{{ people }} 人口</button>
+      </div>
+      <div v-if="variants.length" class="stage-options" role="group" aria-label="同人口变阵">
+        <button v-for="option in variants" :key="option.id" type="button" :aria-pressed="stage.id===option.id" @click="phase=option.id">变阵 {{ option.build?.rank }} · {{ count(option.build?.sample_count) }} 样本</button>
+      </div>
+      <div v-if="stage.build" class="inspector-chips">
+        <span v-if="stage.build.population_rate!=null">该人口占比 {{ rate(stage.build.population_rate) }}</span>
+        <span v-if="stage.build.avg_placement!=null">均名 {{ decimal(stage.build.avg_placement) }}</span>
+        <span v-if="stage.build.top4_rate!=null">前四 {{ rate(stage.build.top4_rate) }}</span>
+        <span v-if="stage.build.top_rate!=null">登顶 {{ rate(stage.build.top_rate) }}</span>
+        <span v-if="stage.build.win_rate!=null">战斗胜率 {{ rate(stage.build.win_rate) }}</span>
+      </div>
       <p v-if="stage.origin==='guide'" class="stage-origin">关联攻略阶段 · {{ stage.source_name }}。并非 dataj 自身成型。</p>
       <p class="stage-count inspector-muted"><b v-if="stage.population!=null">{{ stage.population }} 人口阶段 · </b>{{ stage.hero_count }} 名英雄<span v-if="stage.other_count"> · {{ stage.other_count }} 个召唤物/其他单位</span> · 点击棋子查看详情</p>
       <CompBoard :stage="stage" :selected="selected" @select="selectUnit" />
@@ -124,10 +172,21 @@ function delta(value:unknown){return typeof value==='number' ? `${value>=0 ? '+'
     </section>
     <section v-else class="guide-empty"><h2>文字攻略</h2><p class="inspector-muted">该来源未提供可用的文字攻略与关联阶段，以上为阵容本身的数据。</p></section>
     <section v-if="comp.augments.length"><details class="augment-stats"><summary>dataj 海克斯统计 · {{ comp.augments.length }} 项</summary><UTable class="augment-table" :columns="augmentColumns" :rows="augments" row-key="key"><template #cell-rating="{value}"><UBadge :tone="tierTone(value as string)">{{ value || '—' }}</UBadge></template><template #cell-placement_delta="{value}">{{ delta(value) }}</template></UTable></details></section>
+    <section v-if="comp.dataj_round_augments?.length">
+      <h2>分回合强化</h2>
+      <div class="stage-options" role="group" aria-label="强化回合"><button v-for="round in ['2-1','3-2','4-2']" :key="round" type="button" :aria-pressed="augmentRound===round" @click="augmentRound=round">{{ round }}</button></div>
+      <p class="inspector-muted">同阵容样本，50 局及以上优先显示。</p>
+      <UTable v-if="roundAugments.length" class="augment-table" :columns="roundColumns" :rows="roundAugments" row-key="key" />
+      <p v-else class="inspector-muted">该回合暂无阵容样本</p>
+    </section>
+    <USheet :model-value="!!cardSrc" :title="`${comp.name} · DataJ 一图流`" :width="900" @update:model-value="cardSrc=''">
+      <img v-if="cardSrc" class="dataj-card" :src="cardSrc" :alt="`${comp.name} DataJ 导出图`" />
+    </USheet>
   </article>
 </template>
 <style scoped>
 .comp-inspector { min-width: 0; }
+.dataj-card { display:block; width:100%; height:auto; }
 .comp-metrics { display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:var(--space-1);margin-top:var(--space-3);padding:var(--space-2);background:var(--hover);border-radius:var(--radius-md); }
 .comp-metrics>div {display:flex;flex-direction:column;align-items:center;gap:var(--space-1);font-size:var(--font-sm);}.comp-metrics span,small {color:var(--secondary);font-size:var(--font-xs);}
 .official-note {margin-top:var(--space-2);}.section-heading {display:flex;justify-content:space-between;gap:var(--space-2);align-items:center;}.section-heading h2 {margin:0;}

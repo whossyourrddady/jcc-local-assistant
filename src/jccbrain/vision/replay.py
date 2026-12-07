@@ -10,6 +10,10 @@ from jccbrain.core.models import GameState
 from jccbrain.vision.base import VisionError, VisionProvider
 
 
+class ReplayEnded(VisionError):
+    pass
+
+
 class ReplayProvider(VisionProvider):
     name = "replay"
 
@@ -41,10 +45,10 @@ class ReplayProvider(VisionProvider):
                 self._i += 1
                 if self._i >= len(self._states):
                     if not self.loop:
-                        raise VisionError("回放结束")
+                        raise ReplayEnded("回放结束")
                     self._i = 0
                 self._last_t = time.monotonic()
-            return GameState.from_dict(self._states[self._i])
+            return GameState.from_dict({**self._states[self._i], '_replay': True})
 
     def status(self) -> dict:
         return {"backend": self.name, "file": str(self.path), "frame": self._i, "total": len(self._states)}

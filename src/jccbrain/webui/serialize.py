@@ -31,13 +31,20 @@ def state(st, db) -> dict:
     return {
         **{key: getattr(st, key) for key in ('stage', 'timer', 'gold', 'interest', 'level', 'hp', 'shop_open', 'units_stale')},
         **({'buy_source': asdict(st.buy_source)} if st.buy_source else {}),
-        'phase': st.phase.value, 'xp': list(st.xp) if st.xp is not None else None,
+        'phase': st.phase.value, 'xp': list(st.xp) if st.xp is not None else None, 'odds': st.odds,
         'streak': {key: st.streak.get(key) for key in ('kind', 'n')} if st.streak else None,
         'shop': [asdict(slot) if slot else None for slot in st.shop],
         'traits': [asdict(trait) for trait in st.traits],
         'board': [unit(u, db) for u in st.board], 'bench': [unit(u, db) for u in st.bench],
+        'board_presence': st.raw.get('board_presence', []),
+        'inspecting_unit': st.raw.get('inspecting_unit'),
         'item_bench': [dict(item) for item in st.item_bench],
         'augments_taken': list(st.augments_taken),
+        **({'capture': {'scene': st.raw.get('_scene'), 'client': st.raw.get('_client'), 'frame': st.frame,
+                        'capture_ms': st.raw.get('_capture_ms'), 'ocr_ms': st.raw.get('_ocr_ms'),
+                        'ocr_regions': st.raw.get('_ocr_regions'), 'advice_ms': st.raw.get('_advice_ms'),
+                        'performance': st.raw.get('_performance'),
+                        'message': st.raw.get('_message')}} if '_scene' in st.raw else {}),
         'summary': st.summary(),
     }
 
@@ -161,6 +168,9 @@ def advice(adv) -> dict:
     costs = {hero.name: hero.cost for hero in target.comp.heroes
              if type(hero.cost) is int and 1 <= hero.cost <= 5} if target else {}
     best = max(range(len(adv.augments)), key=lambda i: adv.augments[i].score, default=None)
+    if adv.live_intel:
+        picked = adv.live_intel.get('augment_pick')
+        best = next((i for i, option in enumerate(adv.augments) if option.name == picked), None)
     return {
         'stage': adv.stage, 'phase': adv.phase.value, 'headline': adv.headline, 'locked': adv.locked,
         # Display categories follow the advisor's explicit clause grammar. Original
@@ -186,6 +196,8 @@ def advice(adv) -> dict:
         'sells': [asdict(sell) for sell in adv.sells],
         'augments': [{**asdict(aug), 'best': i == best, 'ai_best': aug.name == adv.ai_augment} for i, aug in enumerate(adv.augments)],
         'augment_situation': adv.augment_situation, 'ai_augment': adv.ai_augment,
+        **({'live_intel': adv.live_intel} if adv.live_intel else {}),
+        **({'pc_hud': adv.pc_hud} if adv.pc_hud else {}),
         'targets': [{'name': row.name, 'have': row.have, 'need': row.need, 'target_star': row.target_star,
                      'cost': row.odds.cost if row.odds else costs.get(row.name),
                      **{key: getattr(row.odds, key) if row.odds else None
@@ -216,7 +228,7 @@ def comp_row(c) -> dict:
 
 
 def comp_detail(c, db) -> dict:
-    from jccbrain.webui.comp_detail import static_detail
+    from jccbrain.webui.comp_detail import dataj_card_path, static_detail
 
     guide = c.guide
     return {
@@ -229,6 +241,12 @@ def comp_detail(c, db) -> dict:
         'augments': [{key: getattr(aug, key) for key in ('name', 'rating', 'avg_placement', 'placement_delta', 'play_rate')}
                      for aug in c.augments[:40]],
         'game_code': c.game_code,
+        'dataj_card': bool(c.source == 'dataj' and c.game_version and dataj_card_path(c, db).is_file()),
+        'dataj_round_augments': [{key: row[key] for key in ('name', 'stage', 'sample_count', 'avg_placement',
+                                                           'top4_rate', 'first_place_rate')}
+                                for row in db.augment_stats if c.source == 'dataj' and row['source'] == 'dataj'
+                                and row['comp_id'] == c.id and row['stage'] != 'all'],
+        'tempo_profiles': [row for row in db.tempo_profiles if c.source == 'dataj' and row['comp_id'] == c.id],
         'guide': {'id': guide.id, 'name': guide.name, 'channels': list(guide.channels),
                   'text': guide.text(), 'author': guide.author, 'recommended_augments': list(guide.recommended_augments),
                   **{key: getattr(guide, key) for key in ('use_count', 'week_use', 'collect_count', 'comment_count', 'stat_date')},
@@ -238,15 +256,17 @@ def comp_detail(c, db) -> dict:
 
 def db_rows(db, kind: str, query: str = '') -> list[dict]:
     query = query.strip()
+    query = db.aliases.get(query, query)
 
     def hit(*values):
         return not query or any(query in (value or '') for value in values)
 
     if kind == 'heroes':
-        return [{'name': h.name, 'cost': h.cost, 'traits': list(h.traits), 'attack_range': h.attack_range,
-                 'skill_name': h.skill_name, 'skill_desc': h.skill_desc}
-                for h in sorted(db.pool_heroes(), key=lambda h: (h.cost, h.name))
-                if hit(h.name, '、'.join(h.traits), h.skill_desc)]
+        return [{'id': h.id, 'name': h.name, 'cost': h.cost, 'shop_tier': h.tier, 'unit_kind': h.unit_kind,
+                 'traits': list(h.traits), 'attack_range': h.attack_range, 'skill_name': h.skill_name,
+                 'skill_desc': h.skill_desc, 'unlocks': [asdict(rule) for rule in h.unlock_conditions if rule.visible]}
+                for h in sorted(db.heroes.values(), key=lambda h: (not h.in_pool, h.cost, h.name, h.id))
+                if hit(h.name, h.id, '、'.join(h.traits), h.skill_desc)]
     if kind == 'traits':
         return [{'name': t.name, 'kind': '特殊机制' if t.activation == 'special' else '独有羁绊' if t.unique else
                  '职业' if t.kind == 'class' else '特质', 'breakpoints': list(t.breakpoints),

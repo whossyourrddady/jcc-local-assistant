@@ -1,276 +1,28 @@
-"""金铲铲之战官方资料库（jcc.qq.com 背后的静态 JSON，game.gtimg.cn 上公开可取）。
-
-- 版本索引 `jkzlk/js/config/versiondataconfig.js`：每个模式/赛季/版本一条，带各数据文件的相对路径。
-- 每个版本的数据文件：chess（英雄）、trait（羁绊）、equip、hex、adventure（自然仙灵等每回合商店事件）、
-  galaxy（开局奇遇）……字段与 dataj /gamedata 基本相同，只是部分键名不同（dataj 就是从这里转来的）。
-- 官方阵容攻略 `lineup_detail_total.json`：地址写在官网的 `data-js/basicConfig.js` 里。
-
-赛季以官方为准：id 为 "<mode>_<season>"（自然之力 = 18_S19），列表来自官网 basicConfig.js 的 season_tabs。
-没有胜率统计：阵容排行、阵容内海克斯表现从 dataj 拿（只覆盖部分赛季）。
-CDN 会缓存版本索引等「会变的」文件，请求时带时间戳参数绕过缓存（不然会拿到旧版本）。
-"""
+"""将本地历史快照转换为资料表。"""
 from __future__ import annotations
 
 import json
 import logging
-import re
-import time
-from typing import Any
-
-import httpx
-
-from jccbrain.core.seasons import Season, make_season
 
 log = logging.getLogger(__name__)
 
+# 旧快照的来源标识只用于存档校验。
 GAMEDATA_BASE = "https://game.gtimg.cn/images/lol/act/jkzlk/js"
 VERSION_INDEX = f"{GAMEDATA_BASE}/config/versiondataconfig.js"
 BASIC_CONFIG = "https://jcc.qq.com/data-js/basicConfig.js"
-LINEUP_FALLBACK = ("https://game.gtimg.cn/images/lol/act/jkzlkauto/json/lineupJson/"
-                   "m{season_num}/{channel}/{mode}/lineup_detail_total.json")
-LINEUP_CHANNEL = "11"           # 官网「阵容列表正式服务渠道」
 LINEUP_TAGS_URL = "https://game.gtimg.cn/images/lol/act/jkzlkauto/json/tagJson/tag.json"
-# 官网阵容页的分类（tag.json 取不到时用）
-LINEUP_TAGS = {"1": "新手推荐", "2": "高手进阶", "3": "趣味娱乐"}
-
 INGAME_HOME = "https://jcc.qq.com/ingame/"
-INGAME_WAY_ID = "2"
-INGAME_LINEUP = ("https://game.gtimg.cn/images/lol/act/jkzlkauto/json/lineupJson/"
-                 "m{season_num}/{way}/{mode}/lineup_detail_total_new.json")
-INGAME_SEASONS = {"18_S19": "19"}
 INGAME_STAT_URL = "https://mlol.qt.qq.com/go/jgame/lineup_stat"
-INGAME_STAT_BATCH = 50
-
-# 同步用到的数据文件：versiondataconfig 里的键名 → 本地名
 FILES = {"herourl": "chess", "traiturl": "trait", "equipurl": "equip", "hexurl": "hex",
          "adventureurl": "adventure", "galaxyurl": "galaxy", "missionurl": "mission"}
+INGAME_SEASONS = {"18_S19": "19"}
+LINEUP_TAGS = {"1": "新手推荐", "2": "高手进阶", "3": "趣味娱乐"}
 
 
 class OfficialError(RuntimeError):
     pass
 
 
-class OfficialClient:
-    def __init__(self, timeout_s: float = 30.0, interval_s: float = 0.2):
-        self.interval_s = interval_s
-        self._last = 0.0
-        self._config: str | None = None
-        self._ingame_way_id: str | None = None
-        self._versions: list[dict] | None = None
-        self.raw_responses: dict[str, bytes] = {}
-        self.raw_posts: list[dict] = []
-        self._http = httpx.Client(timeout=timeout_s, follow_redirects=True,
-                                  headers={"User-Agent": "jccbrain/0.1 (+local desktop tool)",
-                                           "Referer": "https://jcc.qq.com/"})
-
-    def _get_text(self, url: str, fresh: bool = False) -> str:
-        """fresh=True：会随更新变化的文件（版本索引、官网配置、阵容），带时间戳绕过 CDN 缓存。"""
-        wait = self.interval_s - (time.monotonic() - self._last)
-        if wait > 0:
-            time.sleep(wait)
-        params = {"t": str(int(time.time()))} if fresh else None
-        for attempt in range(3):
-            try:
-                r = self._http.get(url, params=params)
-                self._last = time.monotonic()
-                r.raise_for_status()
-                self.raw_responses[url] = r.content
-                return r.text
-            except httpx.HTTPError as e:
-                if attempt == 2:
-                    raise OfficialError(f"{url} 请求失败：{e}") from e
-                time.sleep(1.0 * (attempt + 1))
-        raise AssertionError("unreachable")
-
-    def _get_json(self, url: str, fresh: bool = False) -> Any:
-        try:
-            return json.loads(self._get_text(url, fresh))
-        except ValueError as e:
-            raise OfficialError(f"{url} 不是 JSON：{e}") from e
-
-    def _post_json(self, url: str, body: dict) -> Any:
-        for attempt in range(3):
-            wait = self.interval_s - (time.monotonic() - self._last)
-            if wait > 0:
-                time.sleep(wait)
-            try:
-                r = self._http.post(url, json=body)
-                self._last = time.monotonic()
-                r.raise_for_status()
-                self.raw_posts.append({"url": url, "request": body, "body": r.content})
-                return r.json()
-            except (httpx.HTTPError, ValueError) as e:
-                if attempt == 2:
-                    raise OfficialError(f"{url} 请求失败或不是 JSON：{e}") from e
-                time.sleep(1.0 * (attempt + 1))
-        raise AssertionError("unreachable")
-
-    # ---- 赛季与版本 ----
-    def _basic_config(self) -> str:
-        if self._config is None:
-            self._config = self._get_text(BASIC_CONFIG, fresh=True)
-        return self._config
-
-    def season_tabs(self) -> list[Season]:
-        """官网当前列出的赛季（basicConfig.js 的 season_tabs，跳过注释掉的）。"""
-        text = self._basic_config()
-        m = re.search(r"season_tabs\s*:\s*\[(.*?)\n\s*\]", text, re.S)
-        if not m:
-            raise OfficialError("官网配置里没有 season_tabs")
-        out = []
-        for line in m.group(1).splitlines():
-            if line.lstrip().startswith(("//", "/*", "*")):
-                continue
-            g = re.search(r'mode:\s*"(\w+)",\s*season:\s*"(\w+)",.*?id:\s*"([^"]+)",\s*name:\s*"([^"]+)"', line)
-            if g:
-                mode, code, sid, name = g.groups()
-                out.append(make_season(sid, name.replace("\\n", "·"), mode, code))
-        if not out:
-            raise OfficialError("官网配置的 season_tabs 解析不出赛季")
-        return out
-
-    def versions(self) -> list[dict]:
-        if self._versions is None:
-            self._versions = list(self._get_json(VERSION_INDEX, fresh=True) or [])
-        return list(self._versions)
-
-    def find_version(self, s: Season, version: str | None = None) -> dict:
-        """该赛季的版本条目：指定版本号，或官方标记的最新版本（没有标记时取开始时间最晚的）。"""
-        rows = [v for v in self.versions()
-                if v.get("mode") == s.mode and v.get("season") == s.season and v.get("lang", "CN") == "CN"]
-        if not rows:
-            raise OfficialError(f"官方资料库里找不到「{s.label}」（mode {s.mode} / {s.season}）")
-        if version:
-            hit = [v for v in rows if v.get("version") == version]
-            if not hit:
-                raise OfficialError(f"{s.label} 没有版本 {version}，可选：{', '.join(v['version'] for v in rows)}")
-            return hit[0]
-        newest = [v for v in rows if str(v.get("is_newest_version")) == "1"]
-        return newest[-1] if newest else max(rows, key=lambda v: v.get("version_start_time") or "")
-
-    # ---- 数据文件 ----
-    def gamedata(self, entry: dict) -> dict[str, list[dict]]:
-        """一个版本的全部数据文件：本地名 → 记录列表。"""
-        out: dict[str, list[dict]] = {}
-        for key, name in FILES.items():
-            path = entry.get(key)
-            if not path:
-                out[name] = []
-                continue
-            body = self._get_json(f"{GAMEDATA_BASE}{path}")
-            data = body.get("data", body) if isinstance(body, dict) else body
-            out[name] = list(data.values()) if isinstance(data, dict) else list(data or [])
-        return out
-
-    def lineup_url(self, entry: dict, season_id: str | None = None) -> str:
-        """官方阵容地址。官网配置里的规则并不统一（有的赛季 m 后面的数字和赛季号对不上），优先按配置取。"""
-        key = season_id or f"{entry['mode']}_{entry['season']}"
-        try:
-            text = self._basic_config()
-            channel = (re.search(r"var\s+channel\s*=\s*'(\d+)'", text) or [None, LINEUP_CHANNEL])[1]
-            m = re.search(rf"'{re.escape(key)}'\s*:\s*`([^`]+lineup_detail_total\.json)`", text)
-            if m:
-                return m.group(1).replace("${channel}", channel)
-        except OfficialError as e:
-            log.warning("官网配置读取失败，按默认规则拼阵容地址：%s", e)
-        return LINEUP_FALLBACK.format(season_num=entry["season"].lstrip("S"), channel=LINEUP_CHANNEL,
-                                      mode=entry["mode"])
-
-    def lineup_tags(self) -> dict[str, str]:
-        """阵容分类：line_tag → 名称（新手推荐 / 高手进阶 / 趣味娱乐）。"""
-        try:
-            body = self._get_json(LINEUP_TAGS_URL, fresh=True) or {}
-            tags = {str(k): v.get("title") for k, v in body.items() if isinstance(v, dict) and v.get("title")}
-            return tags or dict(LINEUP_TAGS)
-        except OfficialError as e:
-            log.warning("阵容分类获取失败，用内置分类：%s", e)
-            return dict(LINEUP_TAGS)
-
-    def newest_version(self, s: Season) -> str | None:
-        """该赛季官方最新版本号（只读版本索引，不下载数据文件）。"""
-        try:
-            return self.find_version(s).get("version")
-        except OfficialError:
-            return None
-
-    def lineups(self, entry: dict, season_id: str | None = None) -> list[dict]:
-        body = self._get_json(self.lineup_url(entry, season_id), fresh=True)
-        return list((body or {}).get("lineup_list") or [])
-
-    def ingame_way_id(self) -> str:
-        """微社区阵容渠道，首页配置不可用时缓存默认值。"""
-        if self._ingame_way_id is None:
-            try:
-                text = self._get_text(INGAME_HOME, fresh=True)
-                match = re.search(r"ZMProjectConfig\s*=\s*", text)
-                if not match:
-                    raise ValueError("微社区首页没有 ZMProjectConfig")
-                config, _ = json.JSONDecoder().raw_decode(text, match.end())
-                if not isinstance(config, dict):
-                    raise ValueError("微社区 ZMProjectConfig 不是对象")
-                way = config["lineup_way_id"]
-                if way is None or not str(way).strip():
-                    raise ValueError("微社区 lineup_way_id 为空")
-                self._ingame_way_id = str(way)
-            except (OfficialError, ValueError, KeyError, TypeError) as e:
-                log.warning("微社区配置读取失败，使用默认阵容渠道 %s：%s", INGAME_WAY_ID, e)
-                self._ingame_way_id = INGAME_WAY_ID
-        return self._ingame_way_id
-
-    def ingame_lineup_url(self, season_id: str) -> str | None:
-        """已接入赛季的微社区阵容地址，其余赛季不请求微社区。"""
-        season_num = INGAME_SEASONS.get(season_id)
-        if season_num is None:
-            return None
-        return INGAME_LINEUP.format(season_num=season_num, way=self.ingame_way_id(),
-                                    mode=season_id.split("_", 1)[0])
-
-    def ingame_lineups(self, season_id: str) -> list[dict]:
-        url = self.ingame_lineup_url(season_id)
-        if url is None:
-            return []
-        body = self._get_json(url, fresh=True)
-        return [normalize_lineup(ln) for ln in (body or {}).get("lineup_list") or []]
-
-    def lineup_stats(self, lineup_ids) -> dict[str, dict]:
-        """分批读取微社区热度；任一批失败时由调用方统一降级。"""
-        ids = list(dict.fromkeys(str(i) for i in lineup_ids if str(i)))
-        out = {}
-        for start in range(0, len(ids), INGAME_STAT_BATCH):
-            body = self._post_json(INGAME_STAT_URL, {"mode": 6, "lineup_ids": ids[start:start + INGAME_STAT_BATCH]})
-            if not isinstance(body, dict):
-                raise OfficialError("微社区热度响应不是对象")
-            try:
-                success = int(body.get("result")) == 0
-            except (TypeError, ValueError, OverflowError):
-                success = False
-            if not success:
-                raise OfficialError(f"微社区热度获取失败：{body.get('msg') or body.get('err_msg') or body}")
-            rows = body.get("data") or []
-            if not isinstance(rows, list):
-                raise OfficialError("微社区热度 data 不是列表")
-            for row in rows:
-                if not isinstance(row, dict) or row.get("lineup_id") is None:
-                    continue
-                stat = {}
-                for source, target in (("use", "use"), ("week_use_num", "week_use"),
-                                       ("collect", "collect"), ("comment", "comment")):
-                    try:
-                        value = int(row.get(source))
-                    except (TypeError, ValueError, OverflowError):
-                        value = -1
-                    stat[target] = value if value >= 0 else None
-                stat["stat_date"] = str(row.get("stat_date") or "") or None
-                if stat["stat_date"] is None and all(stat[key] == 0 for key in ("use", "collect", "comment")):
-                    continue
-                out[str(row["lineup_id"])] = stat
-        return out
-
-    def close(self) -> None:
-        self._http.close()
-
-
-# ------------------------------------------------------------------ 转换
 def normalize_lineup(ln: dict) -> dict:
     """统一官网、微社区记录的详情和作者格式，不修改原始记录。"""
     out = dict(ln)
