@@ -219,6 +219,32 @@ def unit_slots(bar) -> list[tuple[int, int, int, int]]:
     return [_rect(bar.min_x - .12 * w + i * .40 * w, bar.max_y + .18 * w, .34 * w) for i in range(3)]
 
 
+def _pc_equipped_frames(image, bar):
+    w = bar.width
+    shift = max(1, round(.032 * w))
+    for slot in range(3):
+        x = bar.min_x + (.40 * slot - .16) * w
+        y = bar.max_y + .18 * w
+        sizes = (.31, .34, .37)
+        frames = {box: frame_score(image, box)
+                  for dx in (0, -shift, shift) for dy in (0, -shift, shift)
+                  for size in sizes for box in [_rect(x + dx, y + dy, size * w)]}
+        score = max(frames.values())
+        if .52 <= score < FRAME_LIMIT and shift >= 2:
+            # A one-pixel registration error is visible on these small icons.
+            offsets = range(-shift, shift + 1)
+            for dx in offsets:
+                for dy in offsets:
+                    for size in sizes:
+                        box = _rect(x + dx, y + dy, size * w)
+                        if box not in frames:
+                            frames[box] = frame_score(image, box)
+            score = max(frames.values())
+        if score >= .55:
+            rect = max(frames, key=frames.get)
+            yield slot, score, rect, [box for box, edge in frames.items() if edge >= .43]
+
+
 def _crop(image, rect):
     x0, y0, x1, y1 = rect
     return image[y0:y1, x0:x1] if 0 <= x0 < x1 <= image.shape[1] and 0 <= y0 < y1 <= image.shape[0] else None
@@ -290,7 +316,7 @@ def _pc_icon_vectors(image: np.ndarray, rect) -> np.ndarray:
     shift = max(1, round(.06 * (x1 - x0)))
     return np.stack([icon_vector(image[y0 + dy:y1 + dy, x0 + dx:x1 + dx], inset)
                      for dx in (-shift, 0, shift) for dy in (-shift, 0, shift)
-                     for inset in (0., .08, .12)])
+                     for inset in (0., .04, .08, .12)])
 
 
 class ItemReader:
@@ -325,15 +351,16 @@ class ItemReader:
     def reset(self):
         self.unknown.clear()
 
-    def _credible(self, scores: np.ndarray, minimum: float = NAME_SCORE) -> dict | None:
+    def _credible(self, scores: np.ndarray, minimum: float = NAME_SCORE, margin: float = NAME_MARGIN) -> dict | None:
         order = np.argsort(scores)[::-1]
-        if scores[order[0]] >= minimum and (len(order) == 1 or scores[order[0]] - scores[order[1]] >= NAME_MARGIN):
+        if scores[order[0]] >= minimum and (len(order) == 1 or scores[order[0]] - scores[order[1]] >= margin):
             return self.catalog.loaded[order[0]]
         return None
 
-    def _pc_match(self, image: np.ndarray, rect, vector: np.ndarray, badge: bool) -> dict | None:
+    def _pc_match(self, image: np.ndarray, rect, vector: np.ndarray, badge: bool,
+                  minimum: float = PC_NAME_SCORE) -> dict | None:
         matrix = self.catalog.matrix
-        if not badge and (match := self._credible(matrix @ vector, PC_NAME_SCORE)) is not None:
+        if not badge and (match := self._credible(matrix @ vector, minimum)) is not None:
             return match
         vectors = _pc_icon_vectors(image, rect)
         if badge:
@@ -341,7 +368,7 @@ class ItemReader:
             vectors = _visible_art(vectors, PC_BADGE_MASK)
         # Compare each competing identity at its own best alignment.
         scores = cv2.gemm(matrix, vectors, 1, None, 0, flags=cv2.GEMM_2_T).max(axis=1)
-        return self._credible(scores, PC_NAME_SCORE)
+        return self._credible(scores, minimum)
 
     def identify(self, patch: np.ndarray, rect, shape, slot: int, bench: bool = False,
                  *, pc_image: np.ndarray | None = None) -> dict:
@@ -364,6 +391,10 @@ class ItemReader:
             best = int(np.argmax(scores))
             if scores[best] >= EXTRA_SCORE:
                 match, extra = self.extra_loaded[best], True
+
+        return self._row(patch, rect, shape, slot, bench, vector, badge, match, extra, feature)
+
+    def _row(self, patch, rect, shape, slot, bench, vector, badge, match, extra=False, feature=None):
         if match:
             name = match['name']
             kind = match['kind'] if extra else KINDS.get(match.get('kind'), '特殊')
@@ -406,12 +437,38 @@ class ItemReader:
         self.last_ms = (time.perf_counter() - start) * 1000
         return found
 
-    def on_unit(self, image: np.ndarray, bar) -> list[dict]:
-        start = time.perf_counter()
+    def _pc_worn(self, image, bar):
         found = []
-        for i, rect in enumerate(unit_slots(bar)):
+        for slot, score, rect, aligned in _pc_equipped_frames(image, bar):
             patch = _crop(image, rect)
-            if patch is not None and frame_score(image, rect) >= FRAME_LIMIT:
-                found.append(self.identify(patch, rect, image.shape, i))
+            vector = icon_vector(patch, inset=0)
+            # A partly covered frame needs a strong icon match before counting it as worn gear.
+            if score >= FRAME_LIMIT:
+                minimum, margin = .70, NAME_MARGIN
+            elif score >= .72:
+                minimum, margin = .74, .14
+            elif score >= .64:
+                minimum, margin = .78, .16
+            else:
+                minimum, margin = .90, .14
+            match = None
+            if self.catalog.loaded:
+                art = np.stack([icon_vector(_crop(image, box), inset) for box in aligned for inset in (0., .08)])
+                scores = cv2.gemm(self.catalog.matrix, art, 1, None, 0, flags=cv2.GEMM_2_T).max(axis=1)
+                match = self._credible(scores, minimum, margin)
+            if match or score >= FRAME_LIMIT:
+                found.append(self._row(patch, rect, image.shape, slot, False, vector, None, match))
+        return found
+
+    def on_unit(self, image: np.ndarray, bar, *, pc=False) -> list[dict]:
+        start = time.perf_counter()
+        if pc:
+            found = self._pc_worn(image, bar)
+        else:
+            found = []
+            for i, rect in enumerate(unit_slots(bar)):
+                patch = _crop(image, rect)
+                if patch is not None and frame_score(image, rect) >= FRAME_LIMIT:
+                    found.append(self.identify(patch, rect, image.shape, i))
         self.last_ms += (time.perf_counter() - start) * 1000
         return found

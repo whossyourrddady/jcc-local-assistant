@@ -246,6 +246,17 @@ def test_unit_equipment_order_is_left_to_right_and_limited_to_three(pixels, cata
     assert found[0]['x'] < found[1]['x'] < found[2]['x']
 
 
+def test_pc_unit_alignment_reads_native_offset_equipment(pixels, catalog):
+    image = np.full((1080, 1920, 3), (63, 120, 154), dtype=np.uint8)
+    bar = Bar(900, 962, 500, 503, .485, .465)
+    x, y, size = 888, 514, 22
+    image[y:y + size, x:x + size] = 12
+    icon = pixels[next(r['array'] for r in DATA['icons'] if r['name'] == '女神之泪')]
+    image[y + 2:y + size - 2, x + 2:x + size - 2] = cv2.resize(icon, (size - 4, size - 4))
+    items = ItemReader(catalog).on_unit(image, bar, pc=True)
+    assert [(item['slot'], item['name']) for item in items] == [(0, '女神之泪')]
+
+
 def test_ambiguous_official_art_does_not_choose_arbitrary_name(catalog, pixels):
     row = next(r for r in catalog.loaded if r['name'] == '水银')
     vector = icon_vector(pixels[row['array']], 0)

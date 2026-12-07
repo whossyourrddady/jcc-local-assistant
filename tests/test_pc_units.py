@@ -2,8 +2,10 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
+import cv2
 import numpy as np
 import pytest
 
@@ -132,7 +134,7 @@ def test_manual_spectate_retries_after_an_all_unknown_frame(pc_scene: PcReader,
 def reader(monkeypatch, tmp_path):
     monkeypatch.setenv('JCC_HOME', str(tmp_path))
     vector = np.asarray([0., 0., 1.], dtype=np.float32)
-    references = UnitReferences('S19')
+    references = UnitReferences(reference_snapshot())
     embedder = Mock()
     embedder.extract.return_value = vector
     items = Mock()
@@ -142,6 +144,12 @@ def reader(monkeypatch, tmp_path):
         '奎桑提': ['护卫', '主宰'],
     })
     return board, references
+
+
+def reference_snapshot(patch='19.1', name='俄洛伊'):
+    units = {'2555': SimpleNamespace(id='2555', name=name),
+             '3558': SimpleNamespace(id='3558', name='奎桑提')}
+    return SimpleNamespace(season_id='S19', game_version=patch, heroes=units, pool_heroes=lambda: units.values())
 
 
 def shop(*names):
@@ -154,6 +162,18 @@ def test_pc_full_health_bar_with_bright_lower_edge():
         image[298:300, x:x+width//2] = 35
         image[300:303, x:x+width] = [127, 208, 145]
     assert [bar.min_x for bar in pc_bars(image, BOARD)] == [450]
+
+
+@pytest.mark.parametrize('width,height', [(1280, 720), (1920, 1080)])
+def test_pc_bright_core_isolated_from_arena_and_avatar(width, height):
+    image = np.full((720, 1280, 3), [64, 156, 127], dtype=np.uint8)
+    for left in (440, 710):
+        image[285:288, left:left + 42] = [127, 226, 147]
+        image[290:292, left:left + 42] = 20
+    image[281:292, 696:708] = [89, 58, 22]
+    image = cv2.resize(image, (width, height), interpolation=cv2.INTER_NEAREST)
+    bars = pc_bars(image, BOARD)
+    assert len(bars) == 1 and bars[0].cx == pytest.approx(460.5 / 1280, abs=.002)
 
 
 def test_shop_identity_follows_the_same_model_onto_board(monkeypatch, tmp_path):
@@ -183,6 +203,15 @@ def test_shop_disappearance_without_matching_gold_keeps_identity_unknown(monkeyp
     assert not tracker.labels
 
 
+def test_two_identical_shop_offers_can_identify_both_new_pieces(monkeypatch, tmp_path):
+    tracker, references = reader(monkeypatch, tmp_path)
+    tracker.read(board_frame(), '2-2', shop('俄洛伊', '俄洛伊', '赛娜', '库奇', '娜美'), 12, True, [], 0)
+    seen, _ = tracker.read(board_frame((.253, .653), (.315, .653)), '2-2',
+                           shop(None, None, '赛娜', '库奇', '娜美'), 10, True, [], 0)
+    assert [unit['name'] for unit in seen['bench']] == ['俄洛伊', '俄洛伊']
+    assert references.path.is_file()
+
+
 def test_singleton_confirmed_by_two_visible_traits(monkeypatch, tmp_path):
     tracker, references = reader(monkeypatch, tmp_path)
     image = board_frame((.48, .475))
@@ -202,7 +231,29 @@ def test_single_purchase_reference_is_insufficient_for_global_match(monkeypatch,
     assert references.match(sample) is None
     references.learn('俄洛伊', sample)
     assert references.match(sample) == '俄洛伊'
-    assert UnitReferences('S19').match(sample) == '俄洛伊'
+    assert UnitReferences(reference_snapshot()).match(sample) == '俄洛伊'
+    assert UnitReferences(reference_snapshot(name='当前译名')).match(sample) == '当前译名'
+    assert UnitReferences(reference_snapshot(patch='19.2')).match(sample) is None
+
+
+def test_two_consistent_purchase_receipts_create_a_local_reference(monkeypatch, tmp_path):
+    _, references = reader(monkeypatch, tmp_path)
+    sample = np.asarray([0., 0., 1.], dtype=np.float32)
+    references.observe('俄洛伊', sample, 'purchase')
+    references.observe('俄洛伊', sample, 'movement')
+    assert not references.path.exists()
+    references.observe('俄洛伊', sample, 'purchase')
+    assert UnitReferences(reference_snapshot()).match(sample) == '俄洛伊'
+
+
+def test_one_similar_pose_does_not_name_an_unconfirmed_piece(monkeypatch, tmp_path):
+    _, references = reader(monkeypatch, tmp_path)
+    references.learn('俄洛伊', np.array([1., 0., 0.], dtype=np.float32))
+    references.learn('俄洛伊', np.array([.72, np.sqrt(1 - .72 ** 2), 0.], dtype=np.float32))
+    references.learn('奎桑提', np.array([0., 0., 1.], dtype=np.float32))
+    y = np.sqrt(1 - .93 ** 2)
+    assert references.match(np.array([.93, -y, 0.], dtype=np.float32)) is None
+    assert references.match(np.array([.93, y, 0.], dtype=np.float32)) == '俄洛伊'
 
 
 def test_unit_detail_binds_only_a_stable_chess_piece_at_the_cursor(monkeypatch, tmp_path):

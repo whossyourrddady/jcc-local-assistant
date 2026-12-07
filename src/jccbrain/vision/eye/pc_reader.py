@@ -66,7 +66,7 @@ class PcReader:
         self.diff = RegionDiff()
         self.lines = {}
         self.items_seen = []
-        self.references = UnitReferences(db.season_id)
+        self.references = UnitReferences(db)
         model = available_model()
         self.board_reader = BoardReader(UnitEmbedder(model) if model else None, self.references,
                                         self.items, self.dictionary.champion_traits)

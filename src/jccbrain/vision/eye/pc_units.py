@@ -14,7 +14,7 @@ from jccbrain.vision.eye.units import Bar, star_of, unit_crop
 
 BOARD = Region(.20, .113, .60, .494)
 BENCH = Region(.207, .607, .57, .096)
-BENCH_LEFT, BENCH_STEP = .241, .0634
+BENCH_LEFT, BENCH_STEP = .253, .0615
 
 
 def exclusive_traits(db):
@@ -29,34 +29,62 @@ def exclusive_traits(db):
             and len(owners[trait.name]) == 1 and owners[trait.name] <= pool}
 
 
-def _pc_green(image):
+def _pc_green(image, minimum=147):
     b, g, r = (image[..., channel].astype(np.int16) for channel in range(3))
-    return (g >= 147) & (g - r >= 15) & (g - b >= 21)
+    return (g >= minimum) & (g - r >= 15) & (g - b >= 21)
+
+
+def _avatar_level(image, left, center):
+    tag = image[center - 5:center + 6, left - 14:left - 2].astype(np.int16)
+    b, g, r = tag.transpose(2, 0, 1)
+    # The player's avatar bar has a blue level badge. Chess pieces have a star tab.
+    return ((b > g + 8) & (b > r + 15) & (b < 150)).mean() >= .40
 
 
 def pc_bars(image, region):
     height, width = image.shape[:2]
-    x0, y0 = round(region.x * width), round(region.y * height)
-    x1, y1 = round((region.x + region.w) * width), round((region.y + region.h) * height)
-    ink = _pc_green(image[y0:y1, x0:x1]).astype(np.uint8)
-    connected = cv2.morphologyEx(ink, cv2.MORPH_CLOSE, np.ones((1, 3), np.uint8))
-    _, _, parts, _ = cv2.connectedComponentsWithStats(connected)
+    x0, y0, x1, y1 = region.px(image)
+    # Include the outline and left-hand tab even for bars close to a region boundary.
+    scale = width / 1280
+    pad = round(16 * scale)
+    origin_x, origin_y = max(0, x0 - pad), max(0, y0 - pad)
+    view = image[origin_y:y1 + pad, origin_x:x1 + pad]
+    if width != 1280:
+        view = cv2.resize(view, (round(view.shape[1] / scale), round(view.shape[0] / scale)),
+                          interpolation=cv2.INTER_AREA)
+    light = view.max(axis=2)
     bars = []
-    for left, top, length, thick, area in parts[1:]:
-        if not (18 <= length <= 64 and 2 <= thick <= 8 and area >= .55 * length * thick):
-            continue
-        if float(ink[top:top + thick, left:left + length].mean()) < .56:
-            continue
-        x, y = int(left + x0), int(top + y0)
-        end_x, end_y = x + int(length), y + int(thick)
-        upper = image[y-2:y, x:end_x].max(axis=2)
-        lower = image[end_y:end_y+2, x:end_x].max(axis=2)
-        top_dark, bottom_dark = (upper < 111).mean(), (lower < 107).mean()
-        # The PC client's full-width bars stay recognizable against a lit arena floor.
-        full_bar = 39 <= length <= 44 and thick <= 4 and max(top_dark, bottom_dark) >= .42
-        if not full_bar and (top_dark < .34 or bottom_dark < .68):
-            continue
-        bars.append(Bar(x, end_x-1, y, end_y-1, (x+(length-1)/2)/width, (y+(thick-1)/2)/height))
+    # The lit core remains separate when the lower green rows merge with a green arena.
+    for minimum, kernel, recovery in ((188, 5, True), (147, 3, False)):
+        ink = _pc_green(view, minimum).astype(np.uint8)
+        connected = cv2.morphologyEx(ink, cv2.MORPH_CLOSE, np.ones((1, kernel), np.uint8))
+        _, _, parts, _ = cv2.connectedComponentsWithStats(connected)
+        for left, top, length, thick, area in parts[1:]:
+            if not (18 <= length <= 64 and 2 <= thick <= 8 and area >= .55 * length * thick):
+                continue
+            end_x, end_y = left + length, top + thick
+            x = origin_x + round(left * scale)
+            y = origin_y + round(top * scale)
+            right = origin_x + round(end_x * scale) - 1
+            bottom = origin_y + round(end_y * scale) - 1
+            cx, cy = (x + right) / 2, (y + bottom) / 2
+            if not (x0 <= cx < x1 and y0 <= cy < y1):
+                continue
+            if ink[top:end_y, left:end_x].mean() < .56:
+                continue
+            if recovery:
+                bottom_edge = (light[end_y:end_y + 4, left:end_x] < 111).mean(axis=1).max()
+                valid = 38 <= length <= 46 and thick <= 5 and bottom_edge >= .82
+            else:
+                upper = (light[top - 2:top, left:end_x] < 111).mean()
+                lower = (light[end_y:end_y + 2, left:end_x] < 107).mean()
+                valid = (39 <= length <= 44 and thick <= 4 and max(upper, lower) >= .42
+                         or upper >= .34 and lower >= .68)
+            if not valid or _avatar_level(view, left, (top + end_y) // 2):
+                continue
+            if any(abs(cx / width - bar.cx) <= .006 and abs(cy / height - bar.cy) <= .008 for bar in bars):
+                continue
+            bars.append(Bar(x, right, y, bottom, cx / width, cy / height))
     return bars
 
 
@@ -144,10 +172,10 @@ class BoardReader:
                     continue
             if bench and slot in units and units[slot].bar.width >= bar.width:
                 continue
-            patch = unit_crop(image, bar)
+            patch = unit_crop(image, bar, gap=round(6 * image.shape[1] / 1280))
             features = self.embedder.extract(patch) if patch is not None and self.embedder else None
             name = self.references.match(features) if features is not None else None
-            sight = Sight(bar, slot, star_of(image, bar), features, self.items.on_unit(image, bar),
+            sight = Sight(bar, slot, star_of(image, bar), features, self.items.on_unit(image, bar, pc=True),
                           name, 'reference' if name else None)
             units[slot if bench else (bar.cx, bar.cy)] = sight
         return sorted(units.values(), key=(lambda u: u.slot) if bench else (lambda u: (u.y, u.x)))
@@ -175,22 +203,28 @@ class BoardReader:
         before = {unit.slot for unit in previous.bench}
         after = {unit.slot for unit in current.bench}
         added = after - before
-        changes = [i for i, (old, new) in enumerate(zip(previous.shop, current.shop)) if old != new]
-        if len(changes) != 1 or len(added) != 1 or not before <= after or sum(bool(row) for row in current.shop) < 2:
+        changes = tuple(i for i, (old, new) in enumerate(zip(previous.shop, current.shop)) if old != new)
+        if not changes or len(changes) != len(added) or not before <= after or sum(bool(row) for row in current.shop) < 2:
             return
-        index = changes[0]
-        if not previous.shop[index] or current.shop[index] or not previous.exact_slots[index]:
+        if any(not previous.shop[i] or current.shop[i] or not previous.exact_slots[i] for i in changes):
             return
-        purchase = previous.stage, previous.shop, previous.gold, index
+        cards = {previous.shop[i] for i in changes}
+        # Several copies of the same card can arrive between frames without ambiguity.
+        if len(cards) != 1:
+            return
+        name, price = cards.pop()
+        purchase = previous.stage, previous.shop, previous.gold, changes
         if purchase == self.consumed_purchase:
             return
-        name, price = previous.shop[index]
-        unit = next(unit for unit in current.bench if unit.slot in added)
-        if (previous.gold-current.gold != price
-                or unit.features is None or (unit.name and unit.name != name)):
+        newcomers = [unit for unit in current.bench if unit.slot in added]
+        if (previous.gold-current.gold != price * len(changes)
+                or any(unit.features is None or (unit.name and unit.name != name and unit.source != 'reference')
+                       for unit in newcomers)):
             return
         self.consumed_purchase = purchase
-        self._confirm(unit, name, 'purchase', shop_slot=index, price=price, previous_gold=previous.gold)
+        slots = {'shop_slot': changes[0]} if len(changes) == 1 else {'shop_slots': changes}
+        for unit in newcomers:
+            self._confirm(unit, name, 'purchase', price=price, previous_gold=previous.gold, **slots)
         return True
 
     def _transfer(self, departed, arrived):
@@ -206,7 +240,7 @@ class BoardReader:
     def _confirm(self, unit, name, source, **evidence):
         unit.name, unit.source = name, source
         if unit.features is not None:
-            self.references.observe(name, unit.features)
+            self.references.observe(name, unit.features, source)
         self.labels.append({'name': name, 'source': source, 'zone': unit.zone,
                             'slot': unit.slot, 'x': round(unit.x, 4), 'y': round(unit.y, 4), **evidence})
 
@@ -253,8 +287,6 @@ class BoardReader:
 
     def read(self, image, stage, shop, gold, shop_visible, traits, count, selected_name=None, confirmed=(), cursor=None):
         self.labels = []
-        if image.shape[1] != 1280:
-            image = cv2.resize(image, (1280, round(image.shape[0] * 1280 / image.shape[1])), interpolation=cv2.INTER_AREA)
         units = Observation(stage, self._units(image, BOARD), self._units(image, BENCH, bench=True),
                             tuple((row['name'], row['cost']) if row else None for row in shop) if shop_visible else (),
                             gold, tuple(bool(row and row['_identity_exact']) for row in shop),

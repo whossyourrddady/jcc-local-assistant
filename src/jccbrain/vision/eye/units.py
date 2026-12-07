@@ -171,12 +171,12 @@ def star_of(img: np.ndarray, b: Bar) -> int | None:
     return 3 if extent >= 2.2 and above >= 3 and below >= 3 else 1
 
 
-def unit_crop(img: np.ndarray, b: Bar) -> np.ndarray | None:
+def unit_crop(img: np.ndarray, b: Bar, *, gap: int = 6) -> np.ndarray | None:
     """血条下方的单位画面。"""
     H, W = img.shape[:2]
     w = b.width
     x0 = int(math.floor(b.min_x - 0.05 * w))
-    y0 = b.max_y + 6
+    y0 = b.max_y + gap
     x1 = int(math.ceil(b.min_x - 0.05 * w + w * 1.15))
     y1 = int(math.ceil(y0 + w * 1.3))
     x0, y0, x1, y1 = max(x0, 0), max(y0, 0), min(x1, W), min(y1, H)
